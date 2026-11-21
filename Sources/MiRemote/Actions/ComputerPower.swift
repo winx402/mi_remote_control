@@ -89,6 +89,7 @@ struct PowerMenuState {
         case quitAppFromOptions(bundleID: String)
         case launchApp(bundleID: String)
         case systemAction(String)
+        case clearNotifications
         case focusInput
         case openSettings
 
@@ -561,7 +562,7 @@ struct PowerMenuState {
         let immediate: [Command] = [.tvWake, .tvStandby, .tvOff, .tvVolumeUp, .tvVolumeDown,
                                    .quitAppFromOptions(bundleID: "example.app"),
                                    .launchApp(bundleID: "example.app"), .focusInput, .openSettings,
-                                   .systemAction("mission_control"), .systemAction("mute")]
+                                   .systemAction("mission_control"), .systemAction("mute"), .clearNotifications]
         guard requiresHold.allSatisfy(\.requiresHoldConfirmation),
               immediate.allSatisfy({ !$0.requiresHoldConfirmation }) else { return false }
         for command in requiresHold + immediate {

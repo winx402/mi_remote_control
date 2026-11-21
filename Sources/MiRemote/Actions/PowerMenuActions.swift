@@ -30,6 +30,8 @@ enum PowerMenuCatalog {
                  detail: unavailable, command: .tvVolumeDown, disabled: !televisionConfigured),
             Item(id: "tv.volumeUp", title: "电视音量 ＋", symbol: "speaker.wave.3", section: "小米电视",
                  detail: unavailable, command: .tvVolumeUp, disabled: !televisionConfigured),
+            Item(id: "system.clearNotifications", title: "清除系统通知", symbol: "bell.slash", section: "工作区",
+                 detail: "关闭当前显示的 macOS 通知。", command: .clearNotifications),
         ]
         for item in SystemMenuCatalog.items where !item.dangerous {
             switch item.action {
@@ -113,6 +115,7 @@ enum PowerMenuActions {
             DockApplications.launch(app)
             completion(.success(()))
         case .systemAction(let name): ActionRunner().run(.system(name)); completion(.success(()))
+        case .clearNotifications: MacNotificationActions.clear(completion: completion)
         case .focusInput: ActionRunner().run(.focusInput); completion(.success(()))
         case .openSettings: ActionRunner().run(.overlay("open_settings")); completion(.success(()))
         case .computer(let request): ComputerPower.execute(request, completion: completion)

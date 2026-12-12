@@ -9,5 +9,11 @@ let package = Package(
             name: "MiRemote",
             path: "Sources/MiRemote"
         ),
+        .executableTarget(
+            name: "RemoteHIDProbe",
+            path: "tools",
+            exclude: ["eventmon.swift", "rawdump.swift", "taptest.swift"],
+            sources: ["hidprobe.swift"]
+        ),
     ]
 )

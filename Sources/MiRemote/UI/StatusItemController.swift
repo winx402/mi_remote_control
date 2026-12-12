@@ -150,6 +150,8 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
                 .environmentObject(model))
         hosting.view.appearance = appearance
         p.contentViewController = hosting
+        // 首次显示时宿主视图的 frame 还可能为零，先用实际内容尺寸定位弹窗。
+        p.contentSize = hosting.view.fittingSize
         popover = p
         p.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
@@ -209,6 +211,7 @@ struct StatusPanelView: View {
                     Text("按键与手势暂不生效，真实键盘不受影响")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .toggleStyle(.switch)
             .controlSize(.small)
@@ -235,8 +238,9 @@ struct StatusPanelView: View {
             }
             .controlSize(.small)
         }
+        // 等宽分段按最长的“遥控器麦克风”计算，三段合计需要约 305 点。
+        .frame(width: 305)
         .padding(Spacing.rowH)
-        .frame(width: 300)
         // 不透明系统底色：外观明确分离浅/深（vibrant 材质会采样身后桌面，浅色下可能显脏）
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { model.syncRemoteSuspended() }

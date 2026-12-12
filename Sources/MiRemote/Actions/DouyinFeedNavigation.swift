@@ -11,10 +11,11 @@ enum DouyinFeedNavigation {
     private static let bundleID = "com.bytedance.douyin.desktop"
 
     private static var handling = false
+    private static let arrowCodes: [RemoteKey: CGKeyCode] = [.left: 123, .right: 124, .down: 125, .up: 126]
 
     /// Returning false preserves the configured action (including OK on ordinary videos).
     static func handle(_ key: RemoteKey) -> Bool {
-        guard [.up, .down, .ok].contains(key),
+        guard key == .ok || arrowCodes[key] != nil,
               NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID else { return false }
         guard !handling else { return true }
         handling = true
@@ -25,18 +26,27 @@ enum DouyinFeedNavigation {
                 throw Controls.Failure("没有找到抖音内容页面")
             }
             guard !isEditing(current) else { resetSelection(); return false }
-            if !isCardGrid(page, in: current) { resetSelection() }
+            let following = categoryRouteMatches("关注", page.url)
+            if following {
+                if [.up, .down, .ok].contains(key) {
+                    if try Controls.withOperation({ try navigateFollowedAuthors(key, in: current) }) { return true }
+                    resetSelection()
+                }
+            } else if !isCardGrid(page, in: current) {
+                resetSelection()
+            }
             switch key {
-            case .up, .down:
-                if Controls.isLivePage(page) {
+            case .up, .down, .left, .right:
+                let vertical = key == .up || key == .down
+                if vertical, Controls.isLivePage(page) {
                     resetSelection()
                     try moveLiveRoom(key == .down ? 1 : -1, page: page)
+                } else if isCardGrid(page, in: current) {
+                    try Controls.withOperation { try moveCard(key, in: current) }
+                } else if vertical || categoryRouteMatches("推荐", page.url) || categoryRouteMatches("关注", page.url) {
+                    if let code = arrowCodes[key] { try Controls.withOperation { try postKey(code, in: current) } }
                 } else {
-                    if isCardGrid(page, in: current) {
-                        try Controls.withOperation { try moveCard(key == .down ? 1 : -1, in: current) }
-                        return true
-                    }
-                    try Controls.withOperation { try postKey(key == .up ? 126 : 125, in: current) }
+                    return false
                 }
             case .ok:
                 guard !Controls.isLivePage(page) else { return false }
@@ -49,6 +59,7 @@ enum DouyinFeedNavigation {
                     preview = selected
                 } else { preview = livePreview(in: current) }
                 guard let preview else { return false }
+                DouyinChannelBrowser.remember(current, page: page)
                 resetSelection()
                 try Controls.withOperation {
                     if isFeaturedGrid(page, in: current) { try openFeaturedCard(preview, in: current) }
@@ -67,9 +78,112 @@ enum DouyinFeedNavigation {
         return true
     }
 
+    private struct FollowRow {
+        let row: Int
+        let control: Int
+        let roomID: String?
+    }
+
+    private static var followedAuthorSelection: (window: AXUIElement, row: AXUIElement)?
+
+    private static func followedAuthors(in snapshot: Snapshot) -> [FollowRow] {
+        var rows: [FollowRow] = []
+        if let live = DouyinChannelBrowser.followSection("正在直播", in: snapshot) {
+            for row in snapshot.nodes.indices where snapshot.nodes[row].parent == live.index {
+                let links = ([row] + Controls.descendants(of: row, in: snapshot)).filter {
+                    let node = snapshot.nodes[$0]
+                    return node.role == "AXLink" && node.url.flatMap(liveRoomID) != nil
+                }
+                if links.count == 1, let link = links.first {
+                    rows.append(FollowRow(row: row, control: link, roomID: snapshot.nodes[link].url.flatMap(liveRoomID)))
+                }
+            }
+        }
+        if let followed = DouyinChannelBrowser.followSection("我的关注", in: snapshot) {
+            for row in snapshot.nodes.indices where snapshot.nodes[row].parent == followed.index {
+                let node = snapshot.nodes[row]
+                if node.role == kAXGroupRole, Controls.hasPress(node.element) {
+                    rows.append(FollowRow(row: row, control: row, roomID: nil))
+                }
+            }
+        }
+        return rows
+    }
+
+    private static func visibleFollowRowFrame(_ row: FollowRow, in snapshot: Snapshot, bounds: CGRect? = nil) -> CGRect? {
+        let rect = (bounds ?? snapshot.nodes[row.row].rect).intersection(snapshot.bounds)
+        guard rect.height >= 24, Controls.visible(rect, in: snapshot) else { return nil }
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(rect.midX), Float(rect.midY), &hit) == .success,
+              let hit, Controls.belongs(hit, to: snapshot.nodes[row.row].element) else { return nil }
+        return rect
+    }
+
+    private static func navigateFollowedAuthors(_ key: RemoteKey, in initial: Snapshot) throws -> Bool {
+        var current = initial
+        var rows = followedAuthors(in: current)
+        if rows.isEmpty {
+            // Chromium can publish the follow route before its creator lists are mounted.
+            try Controls.wait("关注名单尚未加载，请在抖音展开列表后重试", in: initial, timeout: 1.2) {
+                guard let fresh = try? Controls.snapshot(), CFEqual(fresh.window, initial.window),
+                      let page = Controls.primaryPage(fresh.window), categoryRouteMatches("关注", page.url) else { return false }
+                current = fresh
+                rows = followedAuthors(in: fresh)
+                return !rows.isEmpty
+            }
+        }
+        // A creator's works can cover the list without changing the /follow route.
+        let start = key == .up
+            ? rows.indices.reversed().first { visibleFollowRowFrame(rows[$0], in: current) != nil }
+            : rows.indices.first { visibleFollowRowFrame(rows[$0], in: current) != nil }
+        guard let start else { return false }
+        let selected = followedAuthorSelection.flatMap { saved -> Int? in
+            guard CFEqual(saved.window, current.window) else { return nil }
+            return rows.firstIndex { CFEqual(saved.row, current.nodes[$0.row].element) }
+        }
+        if key == .ok {
+            guard let selected, visibleFollowRowFrame(rows[selected], in: current) != nil else {
+                throw Controls.Failure("请先按上下选择主播")
+            }
+            let row = rows[selected]
+            resetSelection()
+            try Controls.press(row.control, in: current)
+            if let roomID = row.roomID {
+                try Controls.waitForPage("抖音尚未进入所选直播间，请重试", in: current, timeout: 5) {
+                    liveRoomID($0.url) == roomID
+                }
+            }
+            return true
+        }
+
+        let step = key == .up ? -1 : 1
+        let next = selected.map { min(max($0 + step, 0), rows.count - 1) } ?? start
+        try selectFollowedAuthor(rows[next], in: current)
+        return true
+    }
+
+    private static func selectFollowedAuthor(_ row: FollowRow, in current: Snapshot) throws {
+        try Controls.validate(current)
+        let element = current.nodes[row.row].element
+        var rect = visibleFollowRowFrame(row, in: current)
+        if rect == nil {
+            guard AXUIElementPerformAction(element, "AXScrollToVisible" as CFString) == .success else {
+                throw Controls.Failure("抖音未能滚动到这位主播")
+            }
+            try Controls.wait("所选主播尚未出现在列表中", in: current, timeout: 0.7) {
+                rect = visibleFollowRowFrame(row, in: current, bounds: Controls.frame(element))
+                return rect != nil
+            }
+        }
+        guard let rect else { return }
+        followedAuthorSelection = (current.window, element)
+        showSelection(rect, title: row.roomID == nil ? "我的关注 · 上下选主播 · OK 看作品" : "正在直播 · 上下选主播 · OK 进房")
+    }
+
     private static func moveLiveRoom(_ direction: Int, page: Controls.Page) throws {
-        let suffix = "的抖音直播间 - 抖音直播"
-        let currentName = String(page.title.dropLast(suffix.count))
+        guard let currentName = Controls.liveRoomAuthor(page) else {
+            throw Controls.Failure("抖音直播间信息尚未加载，请稍候重试")
+        }
         let rooms: [String]
         switch Controls.readLiveRooms() {
         case .success(let names): rooms = names
@@ -161,17 +275,23 @@ enum DouyinFeedNavigation {
                 }
             }
 
-            var confirmed = false
+            var confirmed: Controls.Page?
             repeat {
                 try validateCategoryRequest(pid: pid)
                 if let context = try? Controls.context(), let page = Controls.primaryPage(context.window),
                    isCategoryPage(page), categoryRouteMatches(name, page.url) {
-                    confirmed = true
+                    confirmed = page
                     break
                 }
                 try await Task.sleep(for: .milliseconds(50))
             } while ProcessInfo.processInfo.systemUptime < deadline
-            guard confirmed else { throw Controls.Failure("抖音尚未切换到\(name)，请重试") }
+            guard let confirmed else { throw Controls.Failure("抖音尚未切换到\(name)，请重试") }
+
+            if let current = try? Controls.snapshot(navigationOnly: true),
+               current.pid == pid, Controls.primaryPage(current.window)?.url == confirmed.url {
+                try Controls.validate(current)
+                focusContent(confirmed, in: current)
+            }
 
             if name == "直播" || name == "精选" {
                 let cardsDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + 2)
@@ -217,7 +337,7 @@ enum DouyinFeedNavigation {
         case "精选": return desktop && url.path == "/jingxuan"
         case "推荐": return desktop && (url.path.isEmpty || url.path == "/")
         case "关注": return desktop && url.path == "/follow"
-        case "直播": return url.host == "live.douyin.com" && liveRoomID(url) == nil
+        case "直播": return url.host == "live.douyin.com" && (url.path.isEmpty || url.path == "/")
         default: return false
         }
     }
@@ -251,24 +371,45 @@ enum DouyinFeedNavigation {
         return [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField"].contains(role)
     }
 
-    private static func postKey(_ code: CGKeyCode, in snapshot: Snapshot) throws {
+    static func refreshRoom() -> String? {
+        do {
+            try Controls.withOperation {
+                let snapshot = try Controls.snapshot()
+                guard let page = Controls.primaryPage(snapshot.window),
+                      Controls.liveRoomID(page.url) != nil else { throw Controls.Failure("请先进入抖音直播间") }
+                // 抖音直播播放器的「刷新」提示标有 R。
+                try postKey(15, in: snapshot, flags: [], requirePlayerFocus: true)
+            }
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
+    private static func postKey(_ code: CGKeyCode, in snapshot: Snapshot,
+                                flags: CGEventFlags = [.maskSecondaryFn, .maskNumericPad],
+                                requirePlayerFocus: Bool = false) throws {
         try Controls.validate(snapshot)
         // Desktop navigation can leave focus in its about:blank shell web view.
         // Focus the identified content document without clicking/pause-toggling video.
-        if let page = Controls.primaryPage(snapshot.window),
-           let document = snapshot.nodes.first(where: { $0.role == "AXWebArea" && $0.url == page.url }) {
-            AXUIElementSetAttributeValue(document.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        }
+        if let page = Controls.primaryPage(snapshot.window) { focusContent(page, in: snapshot) }
         guard let source = CGEventSource(stateID: .privateState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else {
             throw Controls.Failure("无法发送抖音导航按键")
         }
-        down.flags = [.maskSecondaryFn, .maskNumericPad]
+        if requirePlayerFocus, isEditing(snapshot) {
+            throw Controls.Failure("焦点仍在输入框，请退出输入后再刷新直播间")
+        }
+        down.flags = flags
         up.flags = down.flags
         try Controls.validate(snapshot)
         down.postToPid(snapshot.pid)
         up.postToPid(snapshot.pid)
+    }
+
+    private static func focusContent(_ page: Controls.Page, in snapshot: Snapshot) {
+        if let document = snapshot.nodes.first(where: { $0.role == "AXWebArea" && $0.url == page.url }) {
+            AXUIElementSetAttributeValue(document.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        }
     }
 
     private struct CardSelection {
@@ -281,7 +422,7 @@ enum DouyinFeedNavigation {
     private static var overlayGeneration: UInt64 = 0
 
     private static func isLiveDirectory(_ page: Controls.Page) -> Bool {
-        page.url.host == "live.douyin.com" && !Controls.isLivePage(page)
+        categoryRouteMatches("直播", page.url)
     }
 
     private static func isFeaturedGrid(_ page: Controls.Page, in snapshot: Snapshot? = nil) -> Bool {
@@ -307,7 +448,9 @@ enum DouyinFeedNavigation {
             guard Controls.visible(node.rect, in: snapshot), node.rect.width >= 150,
                   node.rect.height >= 100, node.rect.intersection(snapshot.bounds).height >= 100 else { return false }
             if node.classes.contains("jingxuanVideoCard") {
-                return Controls.hasPress(node.element)
+                // The card can appear before Chromium publishes its cover identity.
+                // Keep it out of directional selection until OK can re-resolve it.
+                return Controls.hasPress(node.element) && cardIdentity(index, in: snapshot) != nil
             }
             guard node.role == "AXLink", node.classes.contains("LiveLinkA"),
                   let url = node.url, url.host == "live.douyin.com",
@@ -352,21 +495,34 @@ enum DouyinFeedNavigation {
         throw Controls.Failure("视频卡片尚未加载，请重试")
     }
 
-    private static func moveCard(_ direction: Int, in snapshot: Snapshot) throws {
+    private static func moveCard(_ key: RemoteKey, in snapshot: Snapshot) throws {
         let current = try readyCardSnapshot(in: snapshot)
-        let cards = browseCards(in: current)
-        let selected = selectedCard(in: current).flatMap { cards.firstIndex(of: $0) } ?? 0
-        let next = (selected + direction + cards.count) % cards.count
+        let cards = browseCards(in: current).map { index in
+            let node = current.nodes[index]
+            return AppNavigationNode(id: index, label: node.label, role: node.role,
+                                     frame: node.rect.intersection(current.bounds), kind: .button)
+        }
+        let selected = selectedCard(in: current)
+        guard let next = AppNavigationGeometry.target(currentID: selected, direction: key, nodes: cards) else { return }
         try Controls.validate(current)
-        selectCard(cards[next], in: current)
+        if next == selected, key == .up || key == .down, let code = arrowCodes[key] {
+            // Give the native page a chance to scroll beyond the visible rows.
+            try postKey(code, in: current)
+        } else {
+            selectCard(next, in: current)
+        }
     }
 
     private static func selectCard(_ index: Int, in snapshot: Snapshot) {
         guard let identity = cardIdentity(index, in: snapshot) else { return }
         cardSelection = CardSelection(pid: snapshot.pid, window: snapshot.window, identity: identity)
         let number = (browseCards(in: snapshot).firstIndex(of: index) ?? 0) + 1
-        focusOverlay.showTarget(snapshot.nodes[index].rect.intersection(snapshot.bounds),
-                                title: "\(identity.hasPrefix("featured:") ? "精选" : "直播") \(number) · 上下选择 · OK 进入")
+        showSelection(snapshot.nodes[index].rect.intersection(snapshot.bounds),
+                      title: "\(identity.hasPrefix("featured:") ? "精选" : "直播") \(number) · 方向键选择 · OK 进入")
+    }
+
+    private static func showSelection(_ rect: CGRect, title: String) {
+        focusOverlay.showTarget(rect, title: title)
         overlayGeneration &+= 1
         let generation = overlayGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
@@ -378,6 +534,7 @@ enum DouyinFeedNavigation {
         overlayGeneration &+= 1
         focusOverlay.hide()
         cardSelection = nil
+        followedAuthorSelection = nil
     }
 
     private static func livePreview(in snapshot: Snapshot) -> Int? {

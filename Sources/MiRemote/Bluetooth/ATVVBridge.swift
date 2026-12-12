@@ -203,6 +203,7 @@ final class ATVVBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
     /// 主动断连前把原因暂存于此，统一由 didDisconnectPeripheral 发一次事件。
     private var pendingDisconnectReason: String?
+    private var lastSilentVoiceRecovery: TimeInterval?
 
     // MARK: - 生命周期
 
@@ -225,6 +226,30 @@ final class ATVVBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             } else {
                 self.log("waiting for Bluetooth poweredOn (state=\(self.central.state.rawValue))")
             }
+        }
+    }
+
+    /// Re-establish our GATT subscription after a confirmed, silent hold.
+    /// The user's Bluetooth pairing and any in-flight voice session are preserved.
+    func recoverIdleVoiceTransport() {
+        queue.async { [weak self] in
+            guard let self, self.shouldRun, self.central.state == .poweredOn,
+                  self.onRequestVoice.heldToken == nil, !self.onRequestVoice.needsTick,
+                  self.standardFallbackWork == nil, !self.streaming, !self.continuation.isActive,
+                  self.voiceContinuityProbe == nil, self.pendingDisconnectReason == nil else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if let last = self.lastSilentVoiceRecovery, now - last < 30 { return }
+            let reason = "遥控器语音长按未收到音频"
+            guard let peer = self.peripheral else {
+                self.lastSilentVoiceRecovery = now
+                self.requestReconnect(reason: reason)
+                return
+            }
+            guard peer.state == .connected else { return }
+            self.lastSilentVoiceRecovery = now
+            self.pendingDisconnectReason = reason
+            self.continuityLog("SILENT_HOLD_RECOVERY renegotiating GATT")
+            self.central.cancelPeripheralConnection(peer)
         }
     }
 

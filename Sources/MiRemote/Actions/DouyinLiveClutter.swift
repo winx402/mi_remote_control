@@ -90,21 +90,25 @@ enum DouyinLiveClutter {
                   let header = snapshot.nodes[title].parent,
                   let content = snapshot.nodes[header].parent,
                   snapshot.nodes[content].parent == tooltip,
-                  snapshot.nodes[title].classes.contains("gQmBIy9q"),
-                  snapshot.nodes[header].classes.contains("rgmoj9nR"),
-                  snapshot.nodes[content].classes.contains("C98GAVty") else {
+                  snapshot.nodes[title].role == kAXGroupRole,
+                  snapshot.nodes[header].role == kAXGroupRole,
+                  snapshot.nodes[content].role == kAXGroupRole else {
                 throw Failure("无法安全识别抖音展馆提示的关闭按钮")
             }
             guard DouyinControls.visible(snapshot.nodes[content].rect, in: snapshot) else { continue }
-            // Verified against the client's RoomInfoBar markup: close is the X
-            // SVG with its own handler; OcF5f9jf gift actions are outside header.
+            // CSS-module hashes change with client updates. Bind the X to the
+            // exact exhibition title and its header, excluding the gift rows.
+            // The other header image is decorative and has no press action.
             let actions = DouyinControls.descendants(of: header, in: snapshot).filter {
                 DouyinControls.hasPress(snapshot.nodes[$0].element)
             }
             guard actions.count == 1, let close = actions.first,
                   snapshot.nodes[close].parent == header,
                   snapshot.nodes[close].role == kAXImageRole,
-                  snapshot.nodes[close].classes.contains("rQqHZQqi") else {
+                  (8...32).contains(snapshot.nodes[close].rect.width),
+                  snapshot.nodes[close].rect.minX >= snapshot.nodes[title].rect.maxX,
+                  snapshot.nodes[close].rect.maxX <= snapshot.nodes[content].rect.maxX + 1,
+                  abs(snapshot.nodes[close].rect.midY - snapshot.nodes[header].rect.midY) <= 20 else {
                 throw Failure("无法安全识别抖音展馆提示的关闭按钮")
             }
             matches.append(ExhibitionTarget(close: close, content: content))

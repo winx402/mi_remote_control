@@ -138,6 +138,7 @@ final class OverlayUIState: ObservableObject {
     @Published var frontAppName: String?
     @Published var douyinItems = DouyinMenuItem.functions
     @Published var douyinMenuError: String?
+    @Published var douyinChannels = DouyinChannelPickerState()
     @Published var menuIndex = 0
     @Published var menuConfirming = false
     @Published var menuApps: [DockApplications.Entry] = []
@@ -200,7 +201,8 @@ final class OverlayCenter {
         case douyinCategories = "douyin_categories"
         case douyinLive = "douyin_live"
         case douyinRooms = "douyin_rooms"
-        var isDouyinMenu: Bool { self == .douyinLive || self == .douyinCategories || self == .douyinRooms }
+        case douyinChannels = "douyin_channels"
+        var isDouyinMenu: Bool { self == .douyinLive || self == .douyinCategories || self == .douyinRooms || self == .douyinChannels }
         case systemMenu = "system_menu"
         case tutorial = "tutorial"
         case appWheel = "app_wheel"
@@ -237,9 +239,8 @@ final class OverlayCenter {
     private var douyinPendingGroup: DouyinLiveOptions.Group?
     private var douyinNativeReadDepth = 0
     private var douyinMenuOpenedAt: TimeInterval?
-    private var douyinHomeTask: Task<Void, Never>?
-    private var douyinHomePending = false
-    private var douyinHomeGeneration: UInt64 = 0
+    private var douyinChannelTask: Task<Void, Never>?
+    private var douyinChannelGeneration: UInt64 = 0
     private var menuIndex = 0
     private var menuApps: [DockApplications.Entry] = []
     private var runningControlAppIDs: Set<String> = []
@@ -311,7 +312,12 @@ final class OverlayCenter {
 
     /// 异步失败回落可能重复到达；已有同一面板时保持打开，不执行 toggle。
     func ensureOpen(_ name: String) {
-        let canonical = name == "system_menu" ? "computer_power" : name
+        let canonical: String
+        switch name {
+        case "system_menu": canonical = "computer_power"
+        case "douyin_categories", "douyin_rooms": canonical = "douyin_channels"
+        default: canonical = name
+        }
         guard active?.rawValue != canonical else { return }
         open(name)
     }
@@ -326,7 +332,9 @@ final class OverlayCenter {
             log("未知浮层名: \(name)")
             return
         }
-        let kind: Kind = requestedKind == .systemMenu ? .computerPower : requestedKind
+        let kind: Kind = requestedKind == .systemMenu ? .computerPower
+            : (requestedKind == .douyinCategories || requestedKind == .douyinRooms) ? .douyinChannels : requestedKind
+        if requestedKind == .douyinRooms { uiState.douyinChannels.channel = .following }
         if kind == .televisionPower, active != kind, !XiaomiTVController.shared.isIdle {
             log("电视控制繁忙，未重复请求电源菜单")
             return
@@ -345,7 +353,7 @@ final class OverlayCenter {
             close()
             return
         }
-        invalidateDouyinHome()
+        invalidateDouyinChannelRequest()
         if active != nil { close() }
         if kind == .codexSettings || kind.isDouyinMenu || kind == .windowPicker || kind == .systemMenu || kind == .computerPower || kind == .televisionPower {
             MouseMode.shared.deactivate()
@@ -356,28 +364,10 @@ final class OverlayCenter {
         if kind.isDouyinMenu { douyinMenuOpenedAt = ProcessInfo.processInfo.systemUptime }
         onActiveChanged?()
         switch kind {
-        case .douyinCategories:
-            uiState.douyinItems = DouyinMenuItem.categories
-            menuIndex = DouyinFeedNavigation.currentCategoryName().flatMap { name in
-                uiState.douyinItems.firstIndex(of: .category(name))
-            } ?? 0
-            showPanel()
-        case .douyinRooms:
-            panel?.orderOut(nil)
-            switch DouyinControls.readLiveRooms() {
-            case .success(let names) where !names.isEmpty:
-                uiState.douyinItems = names.map(DouyinMenuItem.room)
-                menuIndex = 0
-                showPanel()
-            case .success:
-                close()
-                reportDouyinError("关注列表目前没有正在直播的主播")
-                return
-            case .failure(let error):
-                close()
-                reportDouyinError(error.localizedDescription)
-                return
-            }
+        case .douyinCategories, .douyinRooms, .douyinChannels:
+            // Legacy routes now share the same browser; room settings may still
+            // enter through douyin_rooms to focus the following channel.
+            loadDouyinChannel(uiState.douyinChannels.channel)
         case .douyinLive:
             loadDouyinLiveMenu()
         case .windowPicker:
@@ -507,6 +497,7 @@ final class OverlayCenter {
         let televisionConfiguration = televisionMenuConfiguration
         active = nil
         invalidateDouyinRead()
+        invalidateDouyinChannelRequest()
         douyinMenuOpenedAt = nil
         douyinRootItems.removeAll()
         alternateDouyinItems = nil
@@ -562,7 +553,7 @@ final class OverlayCenter {
     /// 全局返回长按 1.2s 触发：关闭所有浮层与 HUD。层态由引擎自清，
     /// 菜单栏/角标随 onLayerChanged 回到全局态。
     func escapeHatch() {
-        invalidateDouyinHome()
+        invalidateDouyinChannelRequest()
         close()
         mouseStatusText = nil
         noteLayer(0)
@@ -596,6 +587,7 @@ final class OverlayCenter {
             return
         }
         switch active {
+        case .douyinChannels: handleDouyinChannelKey(event.key)
         case .douyinLive, .douyinCategories, .douyinRooms:
             // Navigation out of an in-flight native read must never wait for it.
             if readingDouyinOptions, [.up, .left, .down, .right, .ok].contains(event.key) { return }
@@ -614,12 +606,7 @@ final class OverlayCenter {
                 if uiState.douyinItems.indices.contains(menuIndex) {
                     performDouyinAction(uiState.douyinItems[menuIndex])
                 }
-            case .home:
-                if active == .douyinCategories { close() }
-                else {
-                    dismissDouyinMenu()
-                    _ = handleDouyinShortcut(.home) { self.open($0) }
-                }
+            case .home: showDouyinChannels()
             case .back: backFromDouyinMenu()
             case .menu:
                 if showsMoreDouyinSettings { toggleDouyinMenuSize() }
@@ -677,96 +664,150 @@ final class OverlayCenter {
     }
 
     func handleDouyinShortcut(_ key: RemoteKey, openMenu: @escaping (String) -> Void) -> Bool {
-        // A delayed short tap belongs to the app that received the original press.
+        // A delayed tap belongs to the app that received the original press.
         guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.bytedance.douyin.desktop" else { return true }
-        if key == .home, douyinHomeTask != nil {
-            douyinHomePending = true
-            CodexNavigation.showNotice("返回首页后将打开栏目菜单")
-            return true
-        }
-        let page = DouyinFeedNavigation.shortcutPage()
         if key == .home {
-            if case .category = page {
-                openMenu(Kind.douyinCategories.rawValue)
-            } else {
-                beginDouyinHome(checkMiniWindow: page == nil, openMenu: openMenu)
-            }
+            showDouyinChannels()
             return true
         }
-        guard let page else {
-            if key == .menu, DouyinLiveOptions.isMiniWindow() {
-                openMenu(Kind.douyinLive.rawValue)
-            } else {
-                reportDouyinError("正在等待抖音页面加载，请稍后再按一次")
-            }
+        if key == .back {
+            guard DouyinControls.isLiveRoom() else { return false }
+            reportDouyinError(DouyinControls.goBackFromLive())
             return true
         }
-        switch (key, page) {
-        case (.menu, .category("关注")):
-            openMenu(Kind.douyinRooms.rawValue)
-        case (.menu, .liveRoom):
+        guard key == .menu else { return false }
+        if DouyinControls.isLiveRoom() || DouyinLiveOptions.isMiniWindow() {
             openMenu(Kind.douyinLive.rawValue)
-        default: return false
+            return true
         }
-        return true
+        return false
     }
 
-    private func invalidateDouyinHome() {
-        douyinHomeGeneration &+= 1
-        douyinHomeTask?.cancel()
-        douyinHomeTask = nil
-        douyinHomePending = false
+    private func invalidateDouyinChannelRequest() {
+        douyinChannelGeneration &+= 1
+        douyinChannelTask?.cancel()
+        douyinChannelTask = nil
     }
 
-    private func beginDouyinHome(checkMiniWindow: Bool, openMenu: @escaping (String) -> Void) {
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
-        invalidateDouyinRead()
-        invalidateDouyinHome()
-        let generation = douyinHomeGeneration
-        let started = ProcessInfo.processInfo.systemUptime
-        CodexNavigation.showNotice("正在返回推荐首页…")
-        log("DOUYIN_HOME_STARTED generation=\(generation)")
-        douyinHomeTask = Task { @MainActor [weak self] in
+    /// Home presents the browser without interrupting the underlying page.
+    private func showDouyinChannels(_ channel: DouyinChannelBrowser.Channel? = nil) {
+        if let channel { uiState.douyinChannels.channel = channel }
+        if active == .douyinChannels {
+            loadDouyinChannel(uiState.douyinChannels.channel)
+            restartOverlayIdleTimer()
+        } else {
+            open(Kind.douyinChannels.rawValue)
+        }
+    }
+
+    private func loadDouyinChannel(_ channel: DouyinChannelBrowser.Channel) {
+        guard active == .douyinChannels else { return }
+        invalidateDouyinChannelRequest()
+        stopRepeat()
+        uiState.douyinChannels.beginLoading(channel)
+        showPanel()
+        restartOverlayIdleTimer()
+        let generation = douyinChannelGeneration
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        douyinChannelTask = Task { @MainActor [weak self] in
+            // Let cancelled native settings reads release their operation lock.
+            await Task.yield()
             guard let self else { return }
-            defer {
-                if self.douyinHomeGeneration == generation {
-                    self.douyinHomeTask = nil
-                    self.douyinHomePending = false
-                }
-            }
-            // Give an interrupted native read one turn to observe invalidation and
-            // release its operation lock before Home starts changing the page.
-            try? await Task.sleep(for: .milliseconds(80))
-            guard !Task.isCancelled, self.active == nil,
-                  self.douyinHomeGeneration == generation,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
             while self.douyinNativeReadDepth > 0 {
                 try? await Task.sleep(for: .milliseconds(20))
-                guard !Task.isCancelled, self.active == nil,
-                      self.douyinHomeGeneration == generation,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                guard !Task.isCancelled, self.douyinChannelGeneration == generation else { return }
             }
-            DouyinFeedNavigation.resetSelection()
-            let cancelled = { [weak self] in
-                guard let self else { return true }
-                return self.douyinHomeGeneration != generation || self.active != nil
-            }
-            let error: String?
-            if checkMiniWindow, DouyinLiveOptions.isMiniWindow() {
-                error = DouyinLiveOptions.returnToLargeWindow() ?? DouyinControls.goHome(shouldCancel: cancelled)
-            } else {
-                error = DouyinControls.goHome(shouldCancel: cancelled)
-            }
-            guard self.douyinHomeGeneration == generation,
+            guard !Task.isCancelled, self.active == .douyinChannels,
+                  self.douyinChannelGeneration == generation,
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-            let pending = self.douyinHomePending
-            self.douyinHomeTask = nil
-            self.douyinHomePending = false
-            self.log("DOUYIN_HOME_COMPLETED generation=\(generation) elapsed_ms=\(Int((ProcessInfo.processInfo.systemUptime - started) * 1000)) success=\(error == nil)")
-            self.reportDouyinError(error)
-            if error == nil, pending, self.active == nil {
-                openMenu(Kind.douyinCategories.rawValue)
+            let result = await DouyinChannelBrowser.load(channel)
+            guard !Task.isCancelled, self.active == .douyinChannels,
+                  self.douyinChannelGeneration == generation,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            switch result {
+            case .success(let listing): self.uiState.douyinChannels.receive(listing)
+            case .failure(let error): self.uiState.douyinChannels.fail(error.localizedDescription)
             }
+            self.douyinChannelTask = nil
+            self.showPanel()
+            self.restartOverlayIdleTimer()
+        }
+    }
+
+    private func handleDouyinChannelKey(_ key: RemoteKey) {
+        switch key {
+        case .left, .right:
+            let state = uiState.douyinChannels
+            let next = state.adjacentChannel(key)
+            if !state.isOpening, next != state.channel { loadDouyinChannel(next) }
+        case .up, .down:
+            let step = { [weak self] in self?.uiState.douyinChannels.move(key) }
+            step()
+            startRepeat(key) { step() }
+        case .ok:
+            confirmDouyinChannel()
+        case .home: showDouyinChannels()
+        case .back, .tv: close()
+        // Menu belongs to live settings. Browsing never opens a second room picker.
+        case .menu:
+            if DouyinControls.isLiveRoom() || DouyinLiveOptions.isMiniWindow() { open(Kind.douyinLive.rawValue) }
+        default: break
+        }
+    }
+
+    private func confirmDouyinChannel() {
+        let state = uiState.douyinChannels
+        if state.focusedRow != nil { openSelectedDouyinRoom(); return }
+        openDouyinChannelPage(state.channel)
+    }
+
+    private func openDouyinChannelPage(_ channel: DouyinChannelBrowser.Channel) {
+        performDouyinChannelSelection("正在打开抖音\(channel.rawValue)页…") {
+            await DouyinChannelBrowser.openNativeChannel(channel)
+        }
+    }
+
+    private func openSelectedDouyinRoom(_ row: Int? = nil) {
+        guard active == .douyinChannels, !uiState.douyinChannels.isLoading,
+              !uiState.douyinChannels.isOpening else { return }
+        if let row {
+            guard uiState.douyinChannels.rooms.indices.contains(row) else { return }
+            uiState.douyinChannels.focusedRow = row
+        }
+        guard let room = uiState.douyinChannels.selectedRoom else { return }
+        performDouyinChannelSelection("正在打开直播间…") {
+            await DouyinChannelBrowser.open(room)
+        }
+    }
+
+    private func performDouyinChannelSelection(_ message: String, action: @escaping @MainActor () async -> String?) {
+        guard active == .douyinChannels, !uiState.douyinChannels.isOpening else { return }
+        invalidateDouyinChannelRequest()
+        stopRepeat()
+        uiState.douyinChannels.beginOpening(message)
+        restartOverlayIdleTimer()
+        let generation = douyinChannelGeneration
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        douyinChannelTask = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self else { return }
+            while self.douyinNativeReadDepth > 0 {
+                try? await Task.sleep(for: .milliseconds(20))
+                guard !Task.isCancelled, self.douyinChannelGeneration == generation else { return }
+            }
+            guard !Task.isCancelled, self.active == .douyinChannels,
+                  self.douyinChannelGeneration == generation,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            let error = await action()
+            guard !Task.isCancelled, self.active == .douyinChannels,
+                  self.douyinChannelGeneration == generation,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            self.douyinChannelTask = nil
+            if let error {
+                self.uiState.douyinChannels.fail(error)
+                self.showPanel()
+                self.restartOverlayIdleTimer()
+            } else { self.dismissDouyinMenu() }
         }
     }
 
@@ -807,7 +848,7 @@ final class OverlayCenter {
                                 startingWith initial: [DouyinMenuItem] = DouyinMenuItem.playbackControls) -> [DouyinMenuItem] {
         var items = initial
         for section in ["播放器设置", "弹幕设置", "礼物设置"] {
-            items += groups.filter { DouyinMenuItem.groupSection($0) == section }.map(DouyinMenuItem.playerGroup)
+            items += groups.filter { $0.id != "toolbar.refresh" && DouyinMenuItem.groupSection($0) == section }.map(DouyinMenuItem.playerGroup)
             if section == "播放器设置", needsRetry { items.append(.retryPlayerOptions) }
         }
         items += DouyinMenuItem.roomControls
@@ -1032,15 +1073,17 @@ final class OverlayCenter {
         case .enableSound:
             performAfterDismissingDouyinMenu(DouyinControls.enableSound)
         case .fullscreen:
-            performAfterDismissingDouyinMenu(DouyinControls.enterFullscreen)
+            performAfterDismissingDouyinMenu(DouyinControls.toggleFullscreen)
         case .category(let name):
             performAfterDismissingDouyinMenu { await DouyinFeedNavigation.openCategory(named: name) }
         case .room(let name):
             performAfterDismissingDouyinMenu { DouyinControls.enterLiveRoom(named: name) }
+        case .refreshRoom:
+            performAfterDismissingDouyinMenu(DouyinFeedNavigation.refreshRoom)
         case .clearClutter:
             performAfterDismissingDouyinMenu(DouyinLiveClutter.clear)
         case .chooseRoom:
-            open(Kind.douyinRooms.rawValue)
+            showDouyinChannels(.following)
         }
     }
 
@@ -1212,9 +1255,11 @@ final class OverlayCenter {
         guard active != nil else { return }
         // 系统可能正在等待 Automation 授权或保存文件，结果到达前保留反馈位置。
         if active == .computerPower, powerMenu.isExecuting { return }
+        if active == .douyinChannels,
+           uiState.douyinChannels.isLoading || uiState.douyinChannels.isOpening { return }
         // 会话列表需要阅读标题；给它比图标菜单更长的空闲时间。
         var idleSeconds: TimeInterval = active == .televisionPower ? 30
-            : active == .codexSessions ? 60 : (active == .computerPower || active == .douyinLive) ? 30 : Self.overlayIdleSeconds
+            : active == .codexSessions ? 60 : (active == .computerPower || active == .douyinLive || active == .douyinChannels) ? 30 : Self.overlayIdleSeconds
         if let televisionDeadline, active == .televisionPower {
             let remaining = ContinuousClock().now.duration(to: televisionDeadline).components
             idleSeconds = min(idleSeconds, max(0.05, Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18))
@@ -1762,6 +1807,16 @@ final class OverlayCenter {
             onDismiss: { [weak self] in self?.close() },
             onDouyinBack: { [weak self] in self?.backFromDouyinMenu() },
             onDouyinAction: { [weak self] in self?.performDouyinAction($0) },
+            onDouyinChannel: { [weak self] channel in
+                guard let self else { return }
+                if channel == self.uiState.douyinChannels.channel { self.openDouyinChannelPage(channel) }
+                else { self.loadDouyinChannel(channel) }
+            },
+            onDouyinRetry: { [weak self] in
+                guard let self else { return }
+                self.loadDouyinChannel(self.uiState.douyinChannels.channel)
+            },
+            onDouyinRoom: { [weak self] in self?.openSelectedDouyinRoom($0) },
             onCodexSettingsField: { [weak self] in self?.selectCodexSetting($0) },
             onCodexSettingsOption: { [weak self] in self?.applyCodexSetting($0) },
             onCodexSettingsRetry: { [weak self] in self?.reloadCodexSettings() },
@@ -1802,7 +1857,7 @@ final class OverlayCenter {
     /// 闪一条提示条。基础态平时不常驻提示条，故到点自动收起。
     /// 浮层打开或已在功能层时不打扰——那两种状态的提示条另有主人。
     func noteProfileSwitch(_ bundleID: String?) {
-        if bundleID != "com.bytedance.douyin.desktop" { invalidateDouyinHome() }
+        if bundleID != "com.bytedance.douyin.desktop" { invalidateDouyinChannelRequest() }
         if active?.isDouyinMenu == true, bundleID != "com.bytedance.douyin.desktop" { close() }
         guard active == nil, !dockNavigationActive, applicationNavigationMode == nil,
               mouseStatusText == nil, model?.activeLayer == 0 else { return }
@@ -2016,6 +2071,9 @@ enum HintBarCatalog {
     /// 浮层键表（与各浮层 handleKey 路由保持一致）。
     static func hints(for kind: OverlayCenter.Kind) -> [Hint] {
         switch kind {
+        case .douyinChannels:
+            return [Hint(keys: [.left, .right], text: "切换频道"), Hint(keys: [.up, .down], text: "选直播间"),
+                    Hint(keys: [.ok], text: "打开"), Hint(keys: [.back], text: "关闭")]
         case .douyinLive, .douyinCategories, .douyinRooms:
             return [Hint(keys: [.up, .down], text: "选择"), Hint(keys: [.ok], text: "执行"),
                     Hint(keys: [.back], text: "关闭")]
@@ -2171,6 +2229,9 @@ private struct OverlayRootView: View {
     let onDismiss: () -> Void
     let onDouyinBack: () -> Void
     let onDouyinAction: (DouyinMenuItem) -> Void
+    let onDouyinChannel: (DouyinChannelBrowser.Channel) -> Void
+    let onDouyinRetry: () -> Void
+    let onDouyinRoom: (Int) -> Void
     let onCodexSettingsField: (CodexSessionSettings.Field) -> Void
     let onCodexSettingsOption: (CodexSessionSettings.Option) -> Void
     let onCodexSettingsRetry: () -> Void
@@ -2196,6 +2257,9 @@ private struct OverlayRootView: View {
                 .onTapGesture { onDismiss() }
             Group {
                 switch state.kind {
+                case .douyinChannels:
+                    DouyinChannelPicker(state: state.douyinChannels, onChannel: onDouyinChannel,
+                                        onRoom: onDouyinRoom, onRetry: onDouyinRetry, onDismiss: onDismiss)
                 case .douyinLive, .douyinCategories, .douyinRooms:
                     DouyinLiveMenu(items: state.douyinItems, selected: state.menuIndex, activate: onDouyinAction, onBack: onDouyinBack, message: state.douyinMenuError)
                 case .windowPicker:

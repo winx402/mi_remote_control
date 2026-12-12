@@ -1,23 +1,24 @@
 import SwiftUI
 
 enum DouyinMenuItem: Hashable {
-    case playback, enableSound, fullscreen, chooseRoom, clearClutter, retryPlayerOptions, collapseMore, returnToLargeWindow
+    case playback, enableSound, fullscreen, chooseRoom, clearClutter, refreshRoom, retryPlayerOptions, collapseMore, returnToLargeWindow
     case room(String), category(String)
     case playerGroup(DouyinLiveOptions.Group)
     case playerOption(DouyinLiveOptions.Group, DouyinLiveOptions.Option)
 
     static let categories: [Self] = ["精选", "推荐", "关注", "直播"].map(Self.category)
     static let playbackControls: [Self] = [.playback, .enableSound, .fullscreen]
-    static let roomControls: [Self] = [.chooseRoom, .clearClutter]
+    static let roomControls: [Self] = [.chooseRoom, .clearClutter, .refreshRoom]
     static let functions = playbackControls + roomControls
 
     var title: String {
         switch self {
         case .playback: "播放 / 暂停"
         case .enableSound: "开启声音"
-        case .fullscreen: "全屏播放"
+        case .fullscreen: "切换全屏"
         case .returnToLargeWindow: "返回大窗播放"
         case .chooseRoom: "选择直播间"
+        case .refreshRoom: "刷新直播间"
         case .clearClutter: "清除牛皮癣"
         case .collapseMore: "收起更多设置"
         case .retryPlayerOptions: "重新读取播放器选项"
@@ -34,6 +35,7 @@ enum DouyinMenuItem: Hashable {
         case .fullscreen: "arrow.up.left.and.arrow.down.right"
         case .returnToLargeWindow: "pip.exit"
         case .chooseRoom: "rectangle.stack.fill"
+        case .refreshRoom: "arrow.clockwise.circle"
         case .clearClutter: "eraser.fill"
         case .collapseMore: "chevron.up.circle"
         case .retryPlayerOptions: "arrow.clockwise"
@@ -121,7 +123,7 @@ struct DouyinMenuLayout {
             for index in items.indices {
                 let title: String
                 switch items[index] {
-                case .chooseRoom, .clearClutter: title = "直播间"
+                case .chooseRoom, .clearClutter, .refreshRoom: title = "直播间"
                 case .playerGroup(let group): title = DouyinMenuItem.groupSection(group)
                 case .retryPlayerOptions, .collapseMore: title = "播放器设置"
                 default: title = "播放"
@@ -178,10 +180,10 @@ struct DouyinMenuLayout {
         let rooms = Self(items: [.room("A"), .room("B")], availableSize: size)
         let categories = Self(items: DouyinMenuItem.categories, availableSize: size)
         let singleTile = Self(items: [.playback, .enableSound, .chooseRoom], availableSize: size)
-        return grid.rows == [[0, 1, 2], [3, 4]]
+        return grid.rows == [[0, 1, 2], [3, 4, 5]]
             && grid.move(0, key: .left) == 2 && grid.move(2, key: .right) == 0
             && grid.move(0, key: .up) == 3 && grid.move(3, key: .down) == 0
-            && grid.move(2, key: .down) == 4 && grid.move(4, key: .right) == 3
+            && grid.move(2, key: .down) == 5 && grid.move(5, key: .right) == 3
             && singleTile.move(2, key: .right) == 0
             && rooms.move(0, key: .up) == 1 && rooms.move(1, key: .down) == 0
             && rooms.move(0, key: .left) == 1 && rooms.move(1, key: .right) == 0

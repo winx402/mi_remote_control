@@ -396,13 +396,24 @@ enum CodexConversationControls {
             !matches(button, ["stop", "stop generating", "stop response", "停止", "停止生成", "停止响应", "停止回應"])
     }
 
+    private static func isLocalComposerContainer(role: String, bounds: CGRect, editor: CGRect) -> Bool {
+        guard !["AXWindow", "AXWebArea", "AXScrollArea", "AXDialog", "AXSheet"].contains(role) else { return false }
+        if bounds.height <= editor.height + 145 { return true }
+        // Attachment previews grow above the editor. A taller container must
+        // still hug the editor horizontally and end at its own toolbar.
+        return bounds.minY <= editor.minY
+            && (0...48).contains(editor.minX - bounds.minX)
+            && (0...48).contains(bounds.maxX - editor.maxX)
+            && (0...96).contains(bounds.maxY - editor.maxY)
+    }
+
     private static func composerSend(_ field: Int, nodes: [Node]) -> Int? {
         let input = nodes[field]
         var parent = input.parent
         // Require a local composer container, not an arbitrary Send elsewhere in the window.
         for _ in 0..<8 {
-            guard let root = parent, !["AXWindow", "AXWebArea", "AXScrollArea", "AXDialog", "AXSheet"].contains(nodes[root].role),
-                  nodes[root].rect.height <= input.rect.height + 145 else { break }
+            guard let root = parent,
+                  isLocalComposerContainer(role: nodes[root].role, bounds: nodes[root].rect, editor: input.rect) else { break }
             guard !nodes.indices.contains(where: { $0 != field && nodes[$0].enabled && nodes[$0].editable &&
                 inputRoles.contains(nodes[$0].role) && descendant($0, of: root, in: nodes) }) else { break }
             let result = nodes.indices.filter { index in
@@ -435,9 +446,9 @@ enum CodexConversationControls {
         let deadline = ProcessInfo.processInfo.systemUptime + 0.35
         for _ in 0..<8 {
             guard let group = ancestor, !CFEqual(group, window), ProcessInfo.processInfo.systemUptime < deadline,
-                  isCurrent() else { break }
-            // Do not expand beyond the editor toolbar into the conversation history.
-            if let rect = frame(group), rect.height > editorBounds.height + 145 { break }
+                  isCurrent(),
+                  isLocalComposerContainer(role: string(group, kAXRoleAttribute as CFString) ?? "",
+                                           bounds: frame(group) ?? .zero, editor: editorBounds) else { break }
             if let local = project(app, window: window, rect: bounds, root: group,
                                    pid: front.processIdentifier, budget: 0.08), local.complete,
                let field = local.elements.firstIndex(where: { CFEqual($0, editor) }),
@@ -656,7 +667,8 @@ enum CodexConversationControls {
             case .submit:
                 guard let field = composer(snapshot.nodes, window: snapshot.window),
                       let button = composerSend(field, nodes: snapshot.nodes) else {
-                    unavailable("未找到输入框关联的可用发送按钮，本次未发送。") ; return true
+                    unavailable("未找到输入框关联的可用发送按钮，本次未发送。")
+                    return true
                 }
                 submitComposerButton(button, in: snapshot, isCurrent: isCurrent)
             case .left, .right: break
@@ -1298,6 +1310,20 @@ enum CodexConversationControls {
         guard composerSend(2, nodes: restored) == 3 else { return false }
         restored[3].label = "停止\n发送"
         guard composerSend(2, nodes: restored) == nil else { return false }
+        // An image preview above the editor makes the composer taller than an
+        // ordinary draft, but Send still sits immediately below the same editor.
+        var imageDraft = chat
+        imageDraft[1].label = ""
+        imageDraft[1].rect = CGRect(x: 338, y: 484, width: 624, height: 304)
+        imageDraft[2].label = ""
+        imageDraft[3].rect = CGRect(x: 921, y: 748, width: 28, height: 28)
+        imageDraft.append(Node(parent: 1, role: "AXImage", rect: CGRect(x: 350, y: 496, width: 122, height: 122)))
+        guard composer(imageDraft, window: window) == 2, composerSend(2, nodes: imageDraft) == 3 else { return false }
+        imageDraft[3].enabled = false
+        guard composerSend(2, nodes: imageDraft) == nil else { return false }
+        imageDraft[3].enabled = true
+        imageDraft[1].rect = CGRect(x: 140, y: 120, width: 840, height: 668)
+        guard composerSend(2, nodes: imageDraft) == nil else { return false }
         // Screenshot layout: a question card above the independent chat composer.
         // Question / answer prose is intentionally absent from the metadata projection.
         var card = [

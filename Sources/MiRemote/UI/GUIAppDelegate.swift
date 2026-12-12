@@ -31,6 +31,7 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     private var voiceProbeGeneration: UInt64 = 0
     private let dockNavigation = DockNavigationController()
     private let applicationNavigation = ApplicationNavigationController()
+    private let systemDialogNavigation = SystemDialogNavigation()
     private var dockReturnApplication: NSRunningApplication?
 
     init(uiPreview: Bool) {
@@ -38,8 +39,11 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         super.init()
     }
 
+    private var douyinFollowObserver: Task<Void, Never>?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         Prefs.registerDefaults()
+        if !uiPreview { douyinFollowObserver = Task { await DouyinChannelBrowser.observeFollowing() } }
         // 本地重建会发送 TERM；先走正常清理，避免留下设备级按键中转。
         for number in [SIGINT, SIGTERM] {
             signal(number, SIG_IGN)
@@ -71,12 +75,12 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         // M5 v2 浮层体系：窗口选择器 / 系统功能菜单 / 教程浮层（捕获式）+ 控制模式 HUD。
         let center = OverlayCenter(model: model, services: services)
         overlayCenter = center
-        center.onActiveChanged = { [weak self] in self?.updateNavigationSuspension() }
+        center.onActiveChanged = { [weak self] in self?.updatePanelCapture() }
         center.onOpenSettings = { [weak self] in self?.showWindow() }
         dockNavigation.onActiveChanged = { [weak self, weak center] active in
             center?.noteDockNavigation(active)
             self?.model.dockNavigationStatus = active ? "正在打开 Dock…" : "已退出 Dock 选择"
-            self?.updateNavigationSuspension()
+            self?.updatePanelCapture()
         }
         dockNavigation.onSelectionChanged = { [weak self] name in
             self?.model.dockNavigationStatus = "正在选择：\(name)"
@@ -190,7 +194,9 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        douyinFollowObserver?.cancel()
         CodexDictation.shutdown()
+        systemDialogNavigation.setEnabled(false)
         applicationNavigation.stop()
         dockNavigation.close()
         services?.bridge.cancelVoiceContinuityProbe()
@@ -247,10 +253,19 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         applicationNavigation.configure(effective)
     }
 
+    private func updatePanelCapture() {
+        let panelOpen = overlayCenter?.hasActiveOverlay == true || dockNavigation.isActive
+        // A nonactivating panel leaves the previous window focused in AX. Invalidate
+        // its selection and any pending confirmation until panel capture ends.
+        systemDialogNavigation.setEnabled(!panelOpen && services?.keyMapper?.engine.isSuspended == false)
+        updateNavigationSuspension()
+    }
+
     private func updateNavigationSuspension() {
         applicationNavigation.setSuspended(
             overlayCenter?.hasActiveOverlay == true || dockNavigation.isActive
-                || MouseMode.shared.isActive || services?.keyMapper?.engine.isSuspended == true)
+                || systemDialogNavigation.isActive || MouseMode.shared.isActive
+                || services?.keyMapper?.engine.isSuspended == true)
     }
 
     @objc private func startVoiceProbe() {
@@ -413,7 +428,10 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
 
     private func wireCallbacks(services: AppServices, levelSink: LevelMeterSink) {
         services.onRemoteContextChanged = { [weak self] reason in
-            MainActor.assumeIsolated { self?.overlayCenter?.invalidateTelevisionControlContext(reason: reason) }
+            MainActor.assumeIsolated {
+                self?.systemDialogNavigation.invalidate()
+                self?.overlayCenter?.invalidateTelevisionControlContext(reason: reason)
+            }
         }
         let healthConnection = services.voiceApp.onConnection
         services.voiceApp.onConnection = { [weak self] ok, name in
@@ -460,6 +478,14 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
                 MainActor.assumeIsolated { _ = CodexAppUpdate.handleRemote(key) }
             }
             _ = CodexAppUpdate.refreshRemoteSelection()
+            km.engine.onSystemDialogKey = { [weak self] key, captureID in
+                MainActor.assumeIsolated { self?.systemDialogNavigation.handle(key, captureID: captureID) }
+            }
+            self.systemDialogNavigation.onCaptureChanged = { [weak self, weak km] capture in
+                km?.engine.setSystemDialogCapture(capture)
+                self?.updateNavigationSuspension()
+            }
+            self.updatePanelCapture()
             km.engine.onInputReset = { [weak self] in
                 MainActor.assumeIsolated {
                     if CodexDictation.isActive { CodexDictation.shutdown() }
@@ -517,7 +543,7 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
                 previousSuspend?(suspended)
                 if suspended { CodexDictation.cancel(reason: "遥控暂停") }
                 if suspended { DispatchQueue.main.async { self?.dockNavigation.close() } }
-                DispatchQueue.main.async { self?.updateNavigationSuspension() }
+                DispatchQueue.main.async { self?.updatePanelCapture() }
             }
             if let hid = services.hidEngine {
                 let previousRemoved = hid.onDeviceRemoved

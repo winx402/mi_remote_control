@@ -17,6 +17,7 @@ enum CodexDictation {
     @MainActor static var onPhysicalHoldState: ((Bool) -> Void)?
     /// HID 松手只请求收尾；ATVV STOP／有界等待及已排队 PCM 交付后才结束识别。
     @MainActor static var onPhysicalHoldRelease: ((UInt64) -> Void)?
+    @MainActor static var onPhysicalHoldMissingAudio: ((UInt64) -> Void)?
     /// 新 Codex 会话开始前，清理通用语音工具仍在持有的键／延迟恢复。
     @MainActor static var onPhysicalHoldPrepare: (() -> Void)?
     /// 仅在原目标刚通过上下文复核后续租；服务容器再核对真实 IOHID 按住状态。
@@ -605,8 +606,13 @@ enum CodexDictation {
     }
 
     @MainActor static func endRemoteTransport(token: UInt64, reason: String = "transport") {
-        guard token == remoteGeneration else { return }
+        guard token == remoteGeneration, physicalHoldActive else { return }
         status("传输结束 source=\(reason) hidRelease=\(remoteReleaseRequested) elapsed=\(holdElapsed())s samples=\(remotePCMSamples)")
+        if remoteReleaseRequested, remotePCMSamples == 0 {
+            onPhysicalHoldMissingAudio?(token)
+            stop(reason: "未收到遥控器麦克风音频，请稍后重新按住语音键", restoreImmediately: true)
+            return
+        }
         if remoteIME != nil, !remoteIMEStartup.end() {
             status("音频已保留 engine=wechat；等待音频桥就绪后排空")
             return

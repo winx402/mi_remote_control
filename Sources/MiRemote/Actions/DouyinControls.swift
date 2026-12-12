@@ -10,7 +10,22 @@ enum DouyinControls {
 
     static func isLiveRoom() -> Bool {
         guard let context = try? context(), let page = primaryPage(context.window) else { return false }
-        return isLivePage(page)
+        return liveRoomID(page.url) != nil
+    }
+
+    /// Back exits player fullscreen first, then follows the room’s native back button.
+    static func goBackFromLive() -> String? {
+        perform {
+            let current = try readySnapshot()
+            guard let page = primaryPage(current.window), liveRoomID(page.url) != nil else {
+                throw Failure("请先进入抖音直播间")
+            }
+            if attribute(current.window, "AXFullScreen") as? Bool == true {
+                _ = try setLiveFullscreen(false, in: current)
+                return
+            }
+            try press(try liveBack(in: current), in: current)
+        }
     }
 
     static func goHome(shouldCancel: (() -> Bool)? = nil) -> String? {
@@ -90,22 +105,42 @@ enum DouyinControls {
     /// Enter through the live player's own fullscreen action, never the window's
     /// green button. Check the resulting player layout as well as native fullscreen:
     /// a maximized window and the always-present __playerIsFull class are not proof.
-    static func enterFullscreen() -> String? {
-        perform { _ = try setLiveFullscreen(true, in: readySnapshot()) }
+    static func toggleFullscreen() -> String? {
+        perform { _ = try setLiveFullscreen(nil, in: readySnapshot()) }
     }
 
-    private static func setLiveFullscreen(_ fullscreen: Bool, in current: Snapshot) throws -> Snapshot {
-        guard let page = primaryPage(current.window), isLivePage(page) else {
+    private static func setLiveFullscreen(_ requested: Bool?, in initial: Snapshot) throws -> Snapshot {
+        guard let page = primaryPage(initial.window), let roomID = liveRoomID(page.url) else {
             throw Failure("请先进入抖音直播间")
         }
-        let player = try player(in: current)
-        let control = try uniqueControl(["douyin-player-fullscreen", "xgplayer-fullscreen"],
-                                        player: player, in: current, requireVisible: false)
-        guard let previous = liveFullscreenState(player: player, in: current) else {
-            throw Failure("无法确认抖音直播播放器的全屏状态")
+        // The room route can be active before Chromium mounts the player's toolbar.
+        let readyDeadline = ProcessInfo.processInfo.systemUptime + 3
+        let target: (index: Int, fullscreen: Bool)
+        var current = initial
+        while true {
+            try validate(initial)
+            guard primaryPage(current.window).map({ liveRoomID($0.url) == roomID }) == true else {
+                throw Failure("抖音直播间已改变，请重试")
+            }
+            do {
+                let player = try player(in: current)
+                let control = try uniqueControl(["douyin-player-fullscreen", "xgplayer-fullscreen"],
+                                                player: player, in: current, requireVisible: false)
+                guard let fullscreen = liveFullscreenState(player: player, in: current) else {
+                    throw Failure("无法确认抖音直播播放器的全屏状态")
+                }
+                target = (control, fullscreen)
+                break
+            } catch let failure as Failure {
+                guard ProcessInfo.processInfo.systemUptime < readyDeadline else { throw failure }
+            }
+            yieldForAX(until: readyDeadline)
+            current = try readySnapshot(timeout: max(0, readyDeadline - ProcessInfo.processInfo.systemUptime),
+                                        expectedPID: initial.pid)
         }
-        if previous == fullscreen { return current }
-        try pressControl(control, in: current)
+        let fullscreen = requested ?? !target.fullscreen
+        if target.fullscreen == fullscreen { return current }
+        try pressControl(target.index, in: current)
         // Native fullscreen changes Spaces and may replace the AX window or briefly
         // clear focus. Re-resolve only this process's current focused window; never
         // act on an old AX reference or pick an unrelated AXWindows entry.
@@ -114,8 +149,8 @@ enum DouyinControls {
             try checkCancellation()
             if NSWorkspace.shared.frontmostApplication?.processIdentifier == current.pid,
                let updated = try? snapshot(), updated.pid == current.pid,
-               let updatedPage = primaryPage(updated.window), updatedPage.url == page.url,
-               isLivePage(updatedPage), let player = try? Self.player(in: updated),
+               let updatedPage = primaryPage(updated.window), liveRoomID(updatedPage.url) == roomID,
+               let player = try? Self.player(in: updated),
                liveFullscreenState(player: player, in: updated) == fullscreen,
                fullscreen || (try? liveBack(in: updated)) != nil {
                 try validate(updated)
@@ -236,7 +271,7 @@ enum DouyinControls {
         try snapshot(context: context(), navigationOnly: navigationOnly)
     }
 
-    private static func snapshot(context: (pid: pid_t, app: AXUIElement, window: AXUIElement),
+    static func snapshot(context: (pid: pid_t, app: AXUIElement, window: AXUIElement),
                                  navigationOnly: Bool) throws -> Snapshot {
         let bounds = frame(context.window)
         guard bounds.width >= 320, bounds.height >= 200,
@@ -365,10 +400,15 @@ enum DouyinControls {
         ["douyin.com", "www.douyin.com", "live.douyin.com"].contains(url.host ?? "")
     }
 
-    static func isLivePage(_ page: Page) -> Bool {
+    // The room route is already available while the client still displays a generic title.
+    nonisolated static func isLivePage(_ page: Page) -> Bool {
+        liveRoomID(page.url) != nil
+    }
+
+    nonisolated static func liveRoomAuthor(_ page: Page) -> String? {
         let suffix = "的抖音直播间 - 抖音直播"
-        return page.title.hasSuffix(suffix) && page.title.count > suffix.count
-            && liveRoomID(page.url) != nil
+        guard isLivePage(page), page.title.hasSuffix(suffix), page.title.count > suffix.count else { return nil }
+        return String(page.title.dropLast(suffix.count))
     }
 
     private static func livePage(in snapshot: Snapshot) -> Int? {
@@ -678,11 +718,7 @@ enum DouyinControls {
     }
 
     static func liveBack(in snapshot: Snapshot) throws -> Int {
-        guard let page = livePage(in: snapshot) ?? snapshot.nodes.indices.first(where: {
-            let node = snapshot.nodes[$0]
-            return node.role == "AXWebArea" && node.url.flatMap(liveRoomID) != nil
-                && visible(node.rect, in: snapshot)
-        }) else { throw Failure("当前不是可识别的抖音直播间") }
+        guard let page = livePage(in: snapshot) else { throw Failure("当前不是可识别的抖音直播间") }
         if let back = try desktopBack(page: page, in: snapshot) { return back }
         let headers = descendants(of: page, in: snapshot).filter {
             let n = snapshot.nodes[$0]
@@ -781,8 +817,18 @@ enum DouyinControls {
             restoreBar = try hover(player, at: point, in: snapshot)
         }
         do {
+            // The sliding toolbar exposes a clipped, moving AX frame before its
+            // control reaches the final hit area.
+            var previous = CGRect.null
+            var changedAt = ProcessInfo.processInfo.systemUptime
             try wait("无法显示抖音播放器控件", in: snapshot) {
-                visible(frame(snapshot.nodes[control].element), in: snapshot)
+                let bounds = frame(snapshot.nodes[control].element)
+                let now = ProcessInfo.processInfo.systemUptime
+                if bounds != previous {
+                    previous = bounds
+                    changedAt = now
+                }
+                return visible(bounds, in: snapshot) && now - changedAt >= 0.05
             }
             let restoreControl = try hover(control, in: snapshot)
             return { restoreControl(); restoreBar() }

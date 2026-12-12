@@ -273,9 +273,27 @@ enum SelfTest {
         expect(ATVVReconnectPlan.selfCheck(), "ATVV 重连窗口合并、一次已知尝试、停止与旧代隔离")
         expect(AudioBridge.selfTest(), "长音频按源采样率完整排空并核对样本数（无设备 I/O）")
         expect(VoiceDeliveryGate.selfCheck(), "语音关闭总门、旧会话隔离与清理代次（无音频输出）")
+        expect(HIDEngine.needsListenerReopen(opened: true, previous: .denied, current: .granted)
+               && HIDEngine.needsListenerReopen(opened: true, previous: .unknown, current: .granted)
+               && HIDEngine.needsListenerReopen(opened: false, previous: .granted, current: .granted)
+               && !HIDEngine.needsListenerReopen(opened: true, previous: .granted, current: .granted)
+               && !HIDEngine.needsListenerReopen(opened: false, previous: .denied, current: .denied),
+               "输入监控重新授权后会重建返回键和语音键的原始监听")
         expect(VoiceBridgeApp.voiceContinuationSelfCheck(), "真实 HID 续采授权、松手撤销与三段解码复位保留尾音（无设备 I/O）")
         expect(XiaomiTVController.selfCheck(), "MiLink 报文、成对按键、分片 ACK 与有界队列策略（无网络）")
         expect(DouyinMenuLayout.wrapSelfCheck(), "抖音直播菜单四向穿越、短行与单列边界")
+        expect(DouyinChannelPickerState.selfCheck(), "抖音选台的频道焦点、列表焦点与切换状态")
+        do {
+            let loadingTitle = "的抖音直播间 - 抖音直播"
+            let room = DouyinControls.Page(title: loadingTitle,
+                                           url: URL(string: "https://www.douyin.com/follow/live/123?anchor_id=456")!)
+            let directory = DouyinControls.Page(title: loadingTitle, url: URL(string: "https://live.douyin.com/")!)
+            let namedRoom = DouyinControls.Page(title: "测试主播" + loadingTitle, url: room.url)
+            expect(DouyinControls.isLivePage(room) && !DouyinControls.isLivePage(directory),
+                   "抖音关注直播间按房间路由识别，标题未加载也能确认")
+            expect(DouyinControls.liveRoomAuthor(room) == nil && DouyinControls.liveRoomAuthor(namedRoom) == "测试主播",
+                   "抖音主播身份仍需标题中的实际名称")
+        }
         expect(WindowPickerFlow.selfCheck(), "全局窗口列表上下选择与翻页")
         expect(VoicePressGate.selfCheck(), "语音短按不启动音频、长按预录音与结束清理")
         expect(MouseMode.selfCheck(), "鼠标快慢档、滚动、锁定拖拽及闲置释放")
@@ -286,6 +304,8 @@ enum SelfTest {
         expect(MappingEngine.applicationNavigationSelfCheck(), "应用导航路由、快速连按、菜单优先和全局长按")
         expect(MappingEngine.inputGenerationSelfCheck(), "输入失效立即撤销长按凭据，不依赖延迟主线程回调")
         expect(AppNavigationGeometry.selfCheck(), "通用控件四向几何选择与分区")
+        expect(SystemDialogNavigation.selfCheck(), "系统弹窗角色、横竖布局、四向选择与顺序兼容")
+        expect(MappingEngine.systemDialogSelfCheck(), "系统弹窗四向按键优先路由、关闭恢复和旧按键隔离")
         expect(ApplicationNavigationController.selfCheck(), "应用导航会话/取消与输入状态")
         expect(Set(KeyRemapper.table.map(\.key)).isSuperset(of: [.volUp, .volDown]),
                "音量键进入映射引擎（基础音量 / AI 数字 2、3）")

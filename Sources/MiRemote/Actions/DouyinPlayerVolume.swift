@@ -18,16 +18,25 @@ extension DouyinControls {
               let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else {
             throw Failure("无法调整播放器控件")
         }
-        func isOnControl() -> Bool {
-            guard frame(target).contains(point), let systemHit = hit(in: AXUIElementCreateSystemWide()),
+        let system = AXUIElementCreateSystemWide()
+        func sameWindowHit() -> AXUIElement? {
+            guard frame(target).contains(point), let systemHit = hit(in: system),
                   belongs(systemHit, to: snapshot.window) ||
-                    attribute(systemHit, kAXWindowAttribute).map({ CFEqual($0, snapshot.window) }) == true else { return false }
+                    attribute(systemHit, kAXWindowAttribute).map({ CFEqual($0, snapshot.window) }) == true else { return nil }
+            return systemHit
+        }
+        func isOnControl() -> Bool {
+            guard let systemHit = sameWindowHit() else { return false }
             // ChangeDynamicBg covers the player with a pointer-events:none element.
             let decoration = (attribute(systemHit, "AXDOMClassList") as? [String])?.contains("yt8P0_rC") == true
             return decoration || belongs(systemHit, to: target)
                 || hit(in: snapshot.window).map({ belongs($0, to: target) }) == true
         }
-        guard isOnControl() else { throw Failure("播放器控件的位置已改变，请重新选择") }
+        let failure = "播放器控件的位置已改变，请重新选择"
+        // Chromium can return the room container at a newly revealed slider
+        // until a mouse move updates its hit test. Check the window before
+        // moving, then require the actual slider before pressing.
+        try wait(failure, in: snapshot, timeout: 0.3) { sameWindowHit() != nil }
         move.post(tap: .cghidEventTap)
         defer {
             if let cursor = CGEvent(source: nil)?.location, hypot(cursor.x - point.x, cursor.y - point.y) < 3 {
@@ -35,9 +44,11 @@ extension DouyinControls {
                     .post(tap: .cghidEventTap)
             }
         }
-        yieldForAX(until: ProcessInfo.processInfo.systemUptime + 0.025)
-        try validate(snapshot)
-        guard isOnControl() else { throw Failure("播放器控件的位置已改变，请重新选择") }
+        try wait(failure, in: snapshot, timeout: 0.3) {
+            guard let cursor = CGEvent(source: nil)?.location,
+                  hypot(cursor.x - point.x, cursor.y - point.y) < 3 else { return false }
+            return isOnControl()
+        }
         for event in [down, up] {
             event.flags = []
             event.setIntegerValueField(.mouseEventClickState, value: 1)
@@ -119,7 +130,8 @@ enum DouyinPlayerVolume {
                 guard track.height >= 50, track.width > 0, track.height > track.width else {
                     throw Controls.Failure("没有找到可调节的播放器音量条")
                 }
-                let y = track.maxY - track.height * CGFloat(percent) / 100
+                // Chromium uses whole CSS pixels for the mouse position.
+                let y = (track.maxY - track.height * CGFloat(percent) / 100).rounded()
                 try Controls.click(at: CGPoint(x: track.midX, y: y), inside: slider.element, in: snapshot)
             }
             try Controls.wait("抖音尚未确认音量已调整", in: snapshot, timeout: 2) {

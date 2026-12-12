@@ -109,6 +109,9 @@ final class MappingEngine: @unchecked Sendable {
     /// 浮层键捕获（M5 v2「UI 模态路由」）：非 nil 时按键事件不走动作分发，
     /// 经 mainDispatch 投递到主线程交给浮层处理；浮层关闭（置 nil）即恢复。
     private var overlayHandler: ((ButtonEvent) -> Void)?
+    private var systemDialogCapture: SystemDialogCapture?
+    private var systemDialogPressed: Set<RemoteKey> = []
+    var onSystemDialogKey: ((RemoteKey, UInt64) -> Void)?
     private var codexUpdateDialogActive = false
     private var updateDialogPressed: Set<RemoteKey> = []
     var onCodexUpdateKey: ((RemoteKey) -> Void)?
@@ -124,14 +127,23 @@ final class MappingEngine: @unchecked Sendable {
         }
     }
 
+    func setSystemDialogCapture(_ capture: SystemDialogCapture?) {
+        dispatch { [weak self] in
+            guard let self, self.systemDialogCapture != capture else { return }
+            self.systemDialogCapture = capture
+            // A late AX refresh must not reset a panel's held key or confirmation.
+            guard self.overlayHandler == nil else { return }
+            self._resetInputState(capture == nil ? "系统弹窗关闭" : "系统弹窗出现")
+        }
+    }
+
     private var immediateOverlayDirections = false
     private var prioritizeOverlayNavigationTaps = false
     /// Main-thread app-specific tap hook. False preserves the normal tap action
     /// when the foreground Douyin action is unavailable.
     var onDouyinShortTap: ((RemoteKey) -> Bool)?
-    /// Main-thread foreground Douyin Up/Down/OK hook. Returning false emits one
-    /// native arrow/Return stroke. Horizontal keys keep their normal routes;
-    /// modal capture, mouse and Mission Control win.
+    /// Main-thread foreground Douyin direction/OK hook. Returning false emits
+    /// the native arrow/Return. Modal capture, mouse and global holds still win.
     var onDouyinNavigationTap: ((RemoteKey) -> Bool)? {
         didSet { dispatch { [weak self] in self?.publishTapRoute() } }
     }
@@ -146,7 +158,12 @@ final class MappingEngine: @unchecked Sendable {
         activeBundleID == "com.bytedance.douyin.desktop" && onDouyinNavigationTap != nil
     }
     private func isDouyinNavigationKey(_ key: RemoteKey) -> Bool {
-        key == .up || key == .down || key == .ok
+        isDirection(key) || key == .ok
+    }
+
+    private func usesDouyinHorizontalTap(_ key: RemoteKey) -> Bool {
+        (key == .left || key == .right) && douyinNavigationActive && effectiveLayer == 0
+            && overlayDeclared(key)?.overrideBase != true && !TransientSystemUI.isMissionControlActive()
     }
     private var douyinTapContexts: [RemoteKey: (generation: UInt64, mouseActive: Bool)] = [:]
     private var applicationNavigationEnabled = false
@@ -343,6 +360,7 @@ final class MappingEngine: @unchecked Sendable {
         let directions: Set<RemoteKey> = [.up, .down, .left, .right]
         let native = Set(directions.filter { key in
             !capturesCodexUpdateKeys && !(douyinNavigationActive && isDouyinNavigationKey(key))
+                && (systemDialogCapture == nil || !SystemDialogCapture.keys.contains(key))
                 && !applicationNavigationActive && reservedDirectionAction(key) == nil && customDirectionDouble(key) == nil
                 && (!independent || overlayDeclared(key)?.overrideBase != true)
                 && !codexContextKey(key)
@@ -531,7 +549,10 @@ final class MappingEngine: @unchecked Sendable {
     }
 
     private func _resetInputState(_ reason: String, preserveReservedPresses: Bool = true) {
-        if !preserveReservedPresses { updateDialogPressed.removeAll() }
+        if !preserveReservedPresses {
+            updateDialogPressed.removeAll()
+            systemDialogPressed.removeAll()
+        }
         invalidateInputSession()
         applicationNavigationGestures.reset(preservePressed: preserveReservedPresses)
         codexContextGestures.reset(preservePressed: preserveReservedPresses)
@@ -599,6 +620,22 @@ final class MappingEngine: @unchecked Sendable {
             if !event.isDown { updateDialogPressed.remove(event.key) }
             return
         }
+        if systemDialogPressed.contains(event.key) {
+            if !event.isDown { systemDialogPressed.remove(event.key) }
+            return
+        }
+        if overlayHandler == nil, let capture = systemDialogCapture, SystemDialogCapture.keys.contains(event.key),
+           capture.systemOwned || !capturesCodexUpdateKeys {
+            if event.isDown {
+                systemDialogPressed.insert(event.key)
+                let generation = inputGeneration
+                mainDispatch { [weak self] in
+                    guard let self, self.inputGeneration == generation, !self.isSuspended else { return }
+                    self.onSystemDialogKey?(event.key, capture.id)
+                }
+            }
+            return
+        }
         if capturesCodexUpdateKeys, event.key == .ok || isDirection(event.key) {
             if event.isDown {
                 updateDialogPressed.insert(event.key)
@@ -618,13 +655,14 @@ final class MappingEngine: @unchecked Sendable {
             douyinVoiceGestures.handle(event, holdMs: overlayDeclared(.voice)?.holdMs ?? config.settings.holdMs)
             return
         }
-        if event.isDown, event.key == .home || event.key == .menu {
+        if event.isDown, [.home, .menu, .back].contains(event.key) {
             let tracking = independent ? independentGestures.isTracking(event.key)
                 : (states[event.key]?.phase ?? .idle) != .idle
             if !tracking {
                 douyinTapContexts.removeValue(forKey: event.key)
                 if onDouyinShortTap != nil, activeBundleID == "com.bytedance.douyin.desktop",
                    overlayHandler == nil,
+                   (event.key != .back || !reservedMouseIsActive()),
                    !TransientSystemUI.isMissionControlActive() {
                     douyinTapContexts[event.key] = (inputGeneration, reservedMouseIsActive())
                 }
@@ -697,7 +735,7 @@ final class MappingEngine: @unchecked Sendable {
         else { douyinNavigationSuppressed.removeAll() }
         douyinNavigationPressed.removeAll()
         douyinNavigationGestures.reset()
-        for key in [RemoteKey.up, .down, .ok] {
+        for key in [RemoteKey.up, .down, .left, .right, .ok] {
             douyinTapContexts.removeValue(forKey: key)
         }
     }
@@ -705,8 +743,10 @@ final class MappingEngine: @unchecked Sendable {
     private func handleDouyinNavigation(_ event: ButtonEvent) -> Bool {
         let key = event.key
         guard isDouyinNavigationKey(key) else { return false }
+        let horizontal = key == .left || key == .right
         guard douyinNavigationActive, overlayHandler == nil, !reservedMouseIsActive(),
-              !TransientSystemUI.isMissionControlActive() else {
+              !TransientSystemUI.isMissionControlActive(),
+              !horizontal || (usesDouyinHorizontalTap(key) && reservedDirectionAction(key) == nil && customDirectionDouble(key) == nil) else {
             // A mode can change without an input reset (for example mouse mode).
             // The old physical press must not become a tap in the new mode.
             if douyinNavigationGestures.isTracking(key) {
@@ -739,11 +779,12 @@ final class MappingEngine: @unchecked Sendable {
 
     // MARK: 独立全局手势（保留槽 → 临时面板/鼠标 → App 单击/长按）
 
-    /// In Douyin, two short Home presses have two distinct destinations: the
-    /// recommendation feed and its category picker. Deliver each at key-up.
+    /// Home, Menu and Back each act on release in Douyin, including rapid presses.
     private func usesImmediateDouyinTap(_ key: RemoteKey) -> Bool {
-        guard key == .home || key == .menu else { return false }
+        guard key == .home || key == .menu || key == .back else { return false }
         if douyinTapContexts[key] != nil { return true }
+        // Without an app-owned press, keep Back's existing mouse/modal gestures.
+        if key == .back { return false }
         return prioritizeOverlayNavigationTaps && activeBundleID == "com.bytedance.douyin.desktop"
             && onDouyinShortTap != nil
     }
@@ -774,6 +815,9 @@ final class MappingEngine: @unchecked Sendable {
         if customDirectionDouble(key) != nil {
             if event.isDown, !independentGestures.isTracking(key) {
                 gestureContexts[key] = (contextGeneration, reservedMouseIsActive())
+                if overlayHandler == nil, !reservedMouseIsActive(), usesDouyinHorizontalTap(key) {
+                    douyinTapContexts[key] = (inputGeneration, false)
+                }
             }
             independentGestures.handle(event, policy: .init(
                 doubleMs: max(0, config.settings.doubleMs), holdMs: 1, hasDouble: true, hasHold: false))
@@ -875,6 +919,7 @@ final class MappingEngine: @unchecked Sendable {
         let mouseActive = reservedMouseIsActive()
         let handler = overlayHandler
         let localAction = independentTapAction(key)
+        let douyinTap = usesDouyinHorizontalTap(key)
         let down = ButtonEvent(key: key, isDown: true, timeNs: 0)
         let up = ButtonEvent(key: key, isDown: false, timeNs: 0)
         let valid = { [weak self] in
@@ -889,8 +934,13 @@ final class MappingEngine: @unchecked Sendable {
                 } else if mouseActive {
                     self?.reservedMouseHandle(key, true)
                     self?.reservedMouseHandle(key, false)
-                } else {
-                    self?.runIndependentLocal(localAction)
+                } else if let self {
+                    let fallback: () -> Void = { [weak self] in self?.runIndependentLocal(localAction) }
+                    if douyinTap {
+                        self.douyinTapContexts[key] = (self.inputGeneration, mouseActive)
+                        if self.routeDouyinShortTap(key, fallback: fallback) { return }
+                    }
+                    fallback()
                 }
             },
             hold: { [weak self] in if valid() { self?.runIndependentGlobal(action) } })
@@ -1692,6 +1742,63 @@ extension MappingEngine {
                    "old/custom profiles retain existing geometric navigation")
         }
         return passed
+    }
+
+    static func systemDialogSelfCheck() -> Bool {
+        let clock = ManualClock()
+        let runner = RecordingRunner()
+        var pending: [() -> Void] = []
+        var received: [(RemoteKey, UInt64)] = []
+        var codex: [RemoteKey] = []
+        var config = MappingConfig()
+        config.globalShortcuts = ["left": KeyBinding(hold: .system("space_left"))]
+        let engine = MappingEngine(config: config, runner: runner, delegate: nil,
+            dispatch: { $0() }, scheduleAfter: { clock.schedule($0, $1) }, mainDispatch: { pending.append($0) })
+        engine.onSystemDialogKey = { received.append(($0, $1)) }
+        engine.onCodexUpdateKey = { codex.append($0) }
+        func event(_ key: RemoteKey, _ isDown: Bool) { engine.handle(.init(key: key, isDown: isDown, timeNs: 0)) }
+        func tap(_ key: RemoteKey) { event(key, true); event(key, false) }
+        func drain() { while !pending.isEmpty { pending.removeFirst()() } }
+
+        guard engine.tapRoute.nativeDirections.contains(.right) else { return false }
+        engine.setSystemDialogCapture(.init(id: 1, systemOwned: false))
+        guard engine.tapRoute.nativeDirections.isEmpty else { return false }
+        event(.left, true); event(.left, true); clock.advance(900); event(.left, false)
+        tap(.right); tap(.up); tap(.down); event(.ok, true); drain()
+        guard received.map(\.0) == [.left, .right, .up, .down, .ok], received.allSatisfy({ $0.1 == 1 }),
+              runner.actions.isEmpty else { return false }
+        engine.setSystemDialogCapture(nil)
+        event(.ok, true); event(.ok, false); clock.advance(900); drain()
+        guard received.count == 5, runner.actions.isEmpty,
+              engine.tapRoute.nativeDirections.isSuperset(of: [.up, .down, .right]) else { return false }
+
+        engine.setSystemDialogCapture(.init(id: 2, systemOwned: false))
+        tap(.ok)
+        engine.setSystemDialogCapture(.init(id: 3, systemOwned: false))
+        drain()
+        guard received.count == 5 else { return false }
+        engine.setActiveProfile("com.openai.codex")
+        engine.setCodexUpdateDialogActive(true)
+        tap(.left); drain()
+        guard codex == [.left], received.count == 5 else { return false }
+        engine.setSystemDialogCapture(.init(id: 4, systemOwned: true))
+        tap(.down); drain()
+        guard codex == [.left], received.last?.0 == .down, received.last?.1 == 4 else { return false }
+
+        var panelKeys: [RemoteKey] = []
+        let panelInput: (ButtonEvent) -> Void = { if $0.isDown { panelKeys.append($0.key) } }
+        tap(.right) // queued for the old dialog when the panel opens
+        engine.setOverlayCapture(panelInput, immediateDirections: true)
+        let generation = engine.inputGeneration
+        tap(.up); tap(.right)
+        engine.setSystemDialogCapture(.init(id: 5, systemOwned: true))
+        event(.left, true); clock.advance(900); event(.left, false)
+        tap(.down); tap(.ok); drain()
+        guard panelKeys == [.up, .right, .left, .down, .ok], engine.inputGeneration == generation,
+              received.count == 6, codex == [.left], runner.actions.isEmpty else { return false }
+        engine.setOverlayCapture(nil)
+        tap(.up); drain()
+        return received.count == 7 && received.last?.0 == .up && received.last?.1 == 5
     }
 
     static func applicationNavigationSelfCheck() -> Bool {
@@ -2518,7 +2625,7 @@ extension MappingEngine {
                                    double: .system("mute")),
                 "menu": KeyBinding(tap: .overlay("menu"), hold: .system("volume_down"),
                                    double: .system("play_pause")),
-                "back": KeyBinding(hold: .system("quit_app")),
+                "back": KeyBinding(hold: .system("quit_app"), double: .system("mute")),
             ]
             config.profiles["global"] = bindings
             config.globalShortcuts = independentMode ? bindings : nil
@@ -2547,9 +2654,16 @@ extension MappingEngine {
             expect(taps == [.home, .menu] && runner.actions.isEmpty,
                    "home/menu route on release without waiting for the double window (independent=\(independentMode))")
             taps.removeAll()
+            event(.back, true); event(.back, true); drainMain()
+            expect(taps.isEmpty && runner.actions.isEmpty, "Back waits for release and ignores repeat-down")
+            event(.back, false); drainMain()
+            tap(.back); drainMain()
+            expect(taps == [.back, .back] && runner.actions.isEmpty,
+                   "each live Back release reaches the app hook once in both config generations")
+            taps.removeAll()
             engine.lockedLayer = 2; engine.recomputeLayer()
-            tap(.home); settle(); tap(.menu); settle()
-            expect(taps == [.home, .menu] && runner.actions.isEmpty, "Douyin taps override active mapping layers")
+            tap(.home); settle(); tap(.menu); settle(); tap(.back); settle()
+            expect(taps == [.home, .menu, .back] && runner.actions.isEmpty, "Douyin taps override active mapping layers")
             engine.lockedLayer = 0; engine.recomputeLayer(); taps.removeAll()
             mouseActive = true
             tap(.home); settle(); tap(.menu); settle()
@@ -2576,6 +2690,10 @@ extension MappingEngine {
             acceptsTap = false
             tap(.menu); settle()
             expect(taps == [.menu] && runner.actions == [.overlay("menu")], "declined menu preserves fallback")
+            taps.removeAll(); runner.actions.removeAll()
+            tap(.back); settle()
+            expect(taps == [.back] && runner.actions == [.keyStroke(key: "delete", mods: [])],
+                   "non-live Back declined by handler preserves the existing short action")
             taps.removeAll(); runner.actions.removeAll(); acceptsTap = true
             for key in [RemoteKey.home, .menu] {
                 tap(key); clock.advance(40); tap(key); settle()
@@ -2584,6 +2702,11 @@ extension MappingEngine {
             expect(taps == [.home, .home, .menu, .menu] && runner.actions == [.system("volume_up"), .system("volume_down")],
                    "rapid independent taps stay in Douyin; long press stays global")
             runner.actions.removeAll(); taps.removeAll()
+            event(.back, true); clock.advance(600); event(.back, false); settle()
+            expect(taps.isEmpty && runner.actions == (independentMode
+                ? [.system("quit_app")] : [.keyStroke(key: "delete", mods: [])]),
+                   "Back hold keeps the existing global/legacy behavior without navigating")
+            runner.actions.removeAll()
             engine.setActiveProfile("com.example.other")
             tap(.home); clock.advance(40); tap(.home); settle()
             expect(taps.isEmpty && runner.actions == [.system("mute")], "other apps keep global double")
@@ -2591,6 +2714,13 @@ extension MappingEngine {
             tap(.home); settle()
             expect(taps.isEmpty && runner.actions == [.system("show_desktop")], "other apps keep normal Home")
             runner.actions.removeAll()
+            tap(.back); settle()
+            expect(taps.isEmpty && runner.actions == [.keyStroke(key: "delete", mods: [])],
+                   "other apps keep normal Back")
+            runner.actions.removeAll()
+            engine.setActiveProfile("com.bytedance.douyin.desktop")
+            tap(.back); engine.setActiveProfile("com.example.other"); settle()
+            expect(taps.isEmpty && runner.actions.isEmpty, "switch before queued Back discards navigation")
             engine.setActiveProfile("com.bytedance.douyin.desktop")
             tap(.home); engine.setActiveProfile("com.example.other"); settle()
             expect(taps.isEmpty && runner.actions.isEmpty, "switch before queued delivery discards old tap")
@@ -2752,21 +2882,14 @@ extension MappingEngine {
             }
             func tap(_ key: RemoteKey) { event(key, true); event(key, false) }
             func settle() { clock.advance(700); drainMain() }
-            let keys: [RemoteKey] = [.up, .down, .ok]
+            let keys: [RemoteKey] = [.up, .down, .left, .right, .ok]
             engine.setActiveProfile("com.bytedance.douyin.desktop")
-            expect(engine.tapRoute.nativeDirections == [.left, .right], "Douyin captures only vertical directions")
-            expect(KeyRemapper.directionVerdict(key: .left, isRepeat: false, route: engine.tapRoute) == .rewrite(123)
-                && KeyRemapper.directionVerdict(key: .right, isRepeat: true, route: engine.tapRoute) == .rewrite(124),
-                "horizontal taps and autorepeat stay native in foreground Douyin")
-            tap(.left); tap(.right); settle()
-            expect(taps.isEmpty && runner.actions == ["left_arrow", "right_arrow"].map { .keyStroke(key: $0, mods: []) },
-                "horizontal events never enter the Douyin navigation callback")
-            runner.actions.removeAll()
+            expect(engine.tapRoute.nativeDirections.isEmpty, "Douyin resolves all four directions in its content")
             for key in keys { tap(key); settle() }
             expect(taps == keys && runner.actions.isEmpty, "all navigation taps reach the separate hook")
             taps.removeAll(); accepts = false
             for key in keys { tap(key); settle() }
-            expect(taps == keys && runner.actions == ["up_arrow", "down_arrow", "return"]
+            expect(taps == keys && runner.actions == ["up_arrow", "down_arrow", "left_arrow", "right_arrow", "return"]
                 .map { .keyStroke(key: $0, mods: []) }, "declined taps retain native fallback")
             taps.removeAll(); runner.actions.removeAll(); accepts = true
             if independentMode {
@@ -2780,15 +2903,16 @@ extension MappingEngine {
                     tap(key); settle()
                     event(key, true); clock.advance(700); event(key, false); settle()
                 }
-                expect(taps.isEmpty && runner.actions == [.keyStroke(key: "left_arrow", mods: []), .system("volume_up"),
-                    .keyStroke(key: "right_arrow", mods: []), .system("volume_down")],
-                    "existing horizontal native taps and global holds win in Douyin")
-                runner.actions.removeAll()
+                expect(taps == [.left, .right] && runner.actions == [.system("volume_up"), .system("volume_down")],
+                    "horizontal taps navigate while global holds still win in Douyin")
+                taps.removeAll(); runner.actions.removeAll()
                 reservedConfig.globalShortcuts = ["left": KeyBinding(double: .system("mute"))]
                 engine.setConfig(reservedConfig)
                 tap(.left); clock.advance(40); tap(.left); settle()
                 expect(taps.isEmpty && runner.actions == [.system("mute")], "existing horizontal global double stays configured")
-                runner.actions.removeAll()
+                tap(.left); settle()
+                expect(taps == [.left], "single horizontal tap still navigates when a global double is configured")
+                taps.removeAll(); runner.actions.removeAll()
                 engine.setConfig(config)
             }
             event(.ok, true); event(.ok, true); clock.advance(1500); drainMain()

@@ -414,11 +414,13 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     private var rawVoiceHIDDown = false
     private var rawVoicePressGeneration: UInt64 = 0
     private var codexHoldPressGeneration: UInt64?
+    private var releasedCodexPressGeneration: UInt64?
     /// Physical press identity for remotes using host-requested capture. Bridge callbacks
     /// enqueue on its BLE queue and must not synchronously call back into this service.
     var onPhysicalVoiceKey: ((_ held: Bool, _ generation: UInt64) -> Void)?
     var authorizeVoiceContinuation: ((UInt64) -> Void)?
     var revokeVoiceContinuation: ((UInt64) -> Void)?
+    var recoverVoiceTransport: (() -> Void)?
     private var cleanupCount = 0
     private var _routeRemoteAudio: Bool
     private var _switchInput: Bool
@@ -477,7 +479,12 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
         guard event.key == .voice else { return }
         sessionLock.lock()
         if event.isDown != rawVoiceHIDDown {
-            if event.isDown { rawVoicePressGeneration &+= 1 }
+            if event.isDown {
+                rawVoicePressGeneration &+= 1
+                releasedCodexPressGeneration = nil
+            } else {
+                releasedCodexPressGeneration = codexHoldPressGeneration
+            }
             onPhysicalVoiceKey?(event.isDown, rawVoicePressGeneration)
         }
         rawVoiceHIDDown = event.isDown
@@ -492,6 +499,7 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
         if rawVoiceHIDDown { onPhysicalVoiceKey?(false, rawVoicePressGeneration) }
         rawVoiceHIDDown = false
         codexHoldPressGeneration = nil
+        releasedCodexPressGeneration = nil
         let token = codexRecognitionToken
         sessionLock.unlock()
         if let token { revokeVoiceContinuation?(token) }
@@ -507,6 +515,17 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
         if allowed { authorizeVoiceContinuation?(token) }
     }
 
+    // An empty recognition alone is insufficient: recover only after this
+    // session's actual HID release, never for a cancelled or superseded press.
+    func recoverAfterEmptyCodexHold(token: UInt64) {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        guard codexRecognitionToken == token, releasedCodexPressGeneration == rawVoicePressGeneration,
+              !rawVoiceHIDDown, cleanupCount == 0 else { return }
+        releasedCodexPressGeneration = nil
+        recoverVoiceTransport?()
+    }
+
     static func voiceContinuationSelfCheck() -> Bool {
         let app = VoiceBridgeApp(outputName: nil, wavPath: nil, gainDB: 0, verbose: false,
                                  switchInput: false, doubao: false, sinkOverride: LevelMeterSink())
@@ -514,6 +533,8 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
         app.onPhysicalVoiceKey = { held, generation in physical.append((held ? 1 : -1) * Int(generation)) }
         var authorized: [UInt64] = []
         var revoked: [UInt64] = []
+        var recoveries = 0
+        app.recoverVoiceTransport = { recoveries += 1 }
         app.authorizeVoiceContinuation = { authorized.append($0) }
         app.revokeVoiceContinuation = { revoked.append($0) }
         app.shouldUseCodexPhysicalHold = { true }
@@ -543,14 +564,21 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
         app.renewVoiceContinuation(token: 42)
         guard revoked == [42], authorized == [42],
               app.codexPCM.receive(frame)?.token == 42 else { return false } // tail stays open.
+        app.recoverAfterEmptyCodexHold(token: 41)
+        guard recoveries == 0 else { return false }
+        app.recoverAfterEmptyCodexHold(token: 42)
+        app.recoverAfterEmptyCodexHold(token: 42)
+        guard recoveries == 1 else { return false }
         app.receiveRawVoiceHID(.init(key: .voice, isDown: true, timeNs: 3))
+        app.recoverAfterEmptyCodexHold(token: 42)
         app.renewVoiceContinuation(token: 42)
-        guard authorized == [42] else { return false }
+        guard authorized == [42], recoveries == 1 else { return false }
         app.resetRawVoiceHID()
+        app.recoverAfterEmptyCodexHold(token: 42)
         app.renewVoiceContinuation(token: 42)
         guard revoked == [42, 42], authorized == [42] else { return false }
         app.setCodexPhysicalHold(active: false, token: 43)
-        return revoked == [42, 42, 42] && app.codexPCM.receive(frame) == nil
+        return revoked == [42, 42, 42] && recoveries == 1 && app.codexPCM.receive(frame) == nil
             && physical == [1, -1, 2, -2]
     }
 
@@ -578,6 +606,7 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
                 onPhysicalVoiceKey?(false, press)
             }
             codexHoldPressGeneration = nil
+            releasedCodexPressGeneration = nil
             if let token = codexRecognitionToken { revokeVoiceContinuation?(token) }
             codexReleaseWork?.cancel()
             codexReleaseWork = nil
@@ -921,6 +950,7 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
         if rawVoiceHIDDown { onPhysicalVoiceKey?(false, rawVoicePressGeneration) }
         rawVoiceHIDDown = false
         codexHoldPressGeneration = nil
+        releasedCodexPressGeneration = nil
         pendingVoiceResolution = nil
         pendingVoiceFrames.removeAll()
         pendingVoiceStopped = false
@@ -1409,6 +1439,7 @@ final class AppServices {
         }
         voiceApp.authorizeVoiceContinuation = { [weak bridge] token in bridge?.authorizeVoiceContinuation(token: token) }
         voiceApp.revokeVoiceContinuation = { [weak bridge] token in bridge?.revokeVoiceContinuation(token: token) }
+        voiceApp.recoverVoiceTransport = { [weak bridge] in bridge?.recoverIdleVoiceTransport() }
         health.log = { log("健康 \($0)") }
         voiceApp.onConnection = { [weak health] connected, _ in
             health?.setBLEConnected(connected)
@@ -1450,6 +1481,9 @@ final class AppServices {
                         return
                     }
                     voiceApp.releaseCodexPhysicalHold(token: token)
+                }
+                CodexDictation.onPhysicalHoldMissingAudio = { [weak voiceApp] token in
+                    voiceApp?.recoverAfterEmptyCodexHold(token: token)
                 }
                 CodexDictation.onPhysicalHoldPrepare = { [weak voiceApp] in
                     voiceApp?.prepareCodexPhysicalHold()
@@ -1494,6 +1528,15 @@ final class AppServices {
             }
             health.reinstallMapping = { [weak tap] in
                 tap?.reinstallMapping(reason: "周期健康检查发现映射缺失")
+            }
+            health.onInputMonitoringCheck = { [weak self, weak hid] access in
+                DispatchQueue.main.async {
+                    guard let self, self.started, let hid, self.hidEngine === hid,
+                          hid.refreshInputMonitoring(access) else { return }
+                    self.voiceApp.resetRawVoiceHID()
+                    self.keyMapper?.resetDouyinVoiceReservation()
+                    self.keyMapper?.engine.resetInputState(reason: "重新打开原始按键监听")
+                }
             }
             // 暂停遥控：引擎是唯一事实源，联动 TapEngine（卸/装 hidutil 映射）
             // 与 HealthMonitor（暂停位让健康判定/自动重装豁免）。

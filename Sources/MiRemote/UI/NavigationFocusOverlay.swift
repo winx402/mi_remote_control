@@ -54,13 +54,20 @@ final class NavigationFocusOverlay {
         render(nodeRect: nodeRect, regionRect: regionRect, target: target, primary: primary, title: title)
     }
 
-    func showTarget(_ bounds: CGRect, title: String = "") {
+    func showTarget(_ bounds: CGRect, title: String = "", level: NSWindow.Level = .statusBar) {
         guard let primary = NSScreen.screens.first, bounds.width >= 3, bounds.height >= 3 else { hide(); return }
         let rect = NavigationFocusOverlayGeometry.appKitRect(bounds, primaryTop: primary.frame.maxY)
-        render(nodeRect: rect, regionRect: nil, target: rect, primary: primary, title: title)
+        render(nodeRect: rect, regionRect: nil, target: rect, primary: primary, title: title, level: level)
     }
 
-    private func render(nodeRect: CGRect?, regionRect: CGRect?, target: CGRect, primary: NSScreen, title: String) {
+    func showDialogTarget(_ bounds: CGRect, level: NSWindow.Level) {
+        guard let primary = NSScreen.screens.first, bounds.width >= 3, bounds.height >= 3 else { hide(); return }
+        let rect = NavigationFocusOverlayGeometry.appKitRect(bounds, primaryTop: primary.frame.maxY)
+        render(nodeRect: rect, regionRect: nil, target: rect, primary: primary, title: "", level: level, isDialog: true)
+    }
+
+    private func render(nodeRect: CGRect?, regionRect: CGRect?, target: CGRect, primary: NSScreen, title: String,
+                        level: NSWindow.Level = .statusBar, isDialog: Bool = false) {
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 16, weight: .semibold),
             .foregroundColor: NSColor.white
@@ -73,8 +80,8 @@ final class NavigationFocusOverlay {
         let badgeX = min(max(target.minX, safe.minX), max(safe.minX, safe.maxX - badgeWidth))
         let preferredY = target.maxY + 6
         let badgeY = preferredY + 36 <= safe.maxY ? preferredY : max(safe.minY, target.minY - 42)
-        let badge = CGRect(x: badgeX, y: badgeY, width: min(badgeWidth, safe.width), height: 36)
-        var frame = (regionRect ?? target).union(target).union(title.isEmpty ? .null : badge).insetBy(dx: -8, dy: -8)
+        let badge = title.isEmpty ? CGRect.null : CGRect(x: badgeX, y: badgeY, width: min(badgeWidth, safe.width), height: 36)
+        var frame = (regionRect ?? target).union(target).union(badge).insetBy(dx: -8, dy: -8)
         frame = frame.integral
         if panel == nil {
             let panel = NavigationHighlightPanel(contentRect: frame,
@@ -85,7 +92,6 @@ final class NavigationFocusOverlay {
             panel.ignoresMouseEvents = true
             panel.hidesOnDeactivate = false
             panel.isReleasedWhenClosed = false
-            panel.level = .statusBar
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
             let drawing = NavigationHighlightView(frame: CGRect(origin: .zero, size: frame.size))
             panel.contentView = drawing
@@ -93,12 +99,14 @@ final class NavigationFocusOverlay {
             self.drawing = drawing
         }
         guard let panel, let drawing else { return }
+        panel.level = level
         panel.setFrame(frame, display: false)
         drawing.frame = CGRect(origin: .zero, size: frame.size)
         drawing.nodeRect = nodeRect?.offsetBy(dx: -frame.minX, dy: -frame.minY)
         drawing.regionRect = regionRect?.offsetBy(dx: -frame.minX, dy: -frame.minY)
         drawing.badgeRect = badge.offsetBy(dx: -frame.minX, dy: -frame.minY)
-        drawing.title = title
+        drawing.title = badge.isNull ? "" : title
+        drawing.isDialog = isDialog
         drawing.needsDisplay = true
         panel.orderFrontRegardless()
     }
@@ -127,6 +135,31 @@ private final class NavigationHighlightView: NSView {
     var regionRect: CGRect?
     var badgeRect = CGRect.zero
     var title = ""
+    var isDialog = false
+
+    private func drawDialogFocus(_ rect: CGRect) {
+        let radius = min(rect.width, rect.height) / 2
+        let ring = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+        let accent = NSColor(srgbRed: 0.04, green: 0.48, blue: 1, alpha: 1)
+        accent.withAlphaComponent(0.17).setFill()
+        ring.fill()
+
+        // The bright inset separates the ring from a blue default button.
+        NSGraphicsContext.saveGraphicsState()
+        let halo = NSShadow()
+        halo.shadowColor = accent.withAlphaComponent(0.60)
+        halo.shadowBlurRadius = 5
+        halo.shadowOffset = .zero
+        halo.set()
+        NSColor.white.withAlphaComponent(0.96).setStroke()
+        ring.lineWidth = 7
+        ring.stroke()
+        NSGraphicsContext.restoreGraphicsState()
+
+        accent.setStroke()
+        ring.lineWidth = 4.5
+        ring.stroke()
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         if let regionRect {
@@ -137,6 +170,10 @@ private final class NavigationHighlightView: NSView {
             path.stroke()
         }
         if let nodeRect {
+            if isDialog {
+                drawDialogFocus(nodeRect)
+                return
+            }
             let path = NSBezierPath(roundedRect: nodeRect.insetBy(dx: -2, dy: -2), xRadius: 7, yRadius: 7)
             NSColor.white.withAlphaComponent(0.95).setStroke()
             path.lineWidth = 7

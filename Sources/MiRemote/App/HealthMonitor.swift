@@ -214,6 +214,7 @@ final class HealthMonitor: @unchecked Sendable {
     var log: ((String) -> Void)?
     /// 周期检查发现映射缺失时的修复动作（main 接 TapEngine.reinstallMapping）。
     var reinstallMapping: (() -> Void)?
+    var onInputMonitoringCheck: ((EnvCheckState) -> Void)?
 
     private var timer: DispatchSourceTimer?
     private let queue = DispatchQueue(label: "com.miremote.health")
@@ -301,7 +302,7 @@ final class HealthMonitor: @unchecked Sendable {
 
     private func periodicCheck() {
         let ax = EnvironmentCheck.accessibility().state == .granted
-        let im = EnvironmentCheck.inputMonitoring().state != .denied
+        let inputMonitoring = EnvironmentCheck.inputMonitoring().state
         var mappingMissing = false
         var queryFailed = false
         let (keys, tapAlive, suspended) = state.withLock {
@@ -319,7 +320,7 @@ final class HealthMonitor: @unchecked Sendable {
         }
         update { s in
             s.accessibilityGranted = ax
-            s.inputMonitoringGranted = im
+            s.inputMonitoringGranted = inputMonitoring != .denied
             if keys, tapAlive, !suspended {
                 s.mappingQueryFailed = queryFailed
                 if !queryFailed { s.mappingInstalled = !mappingMissing }
@@ -327,6 +328,7 @@ final class HealthMonitor: @unchecked Sendable {
                 s.mappingQueryFailed = false
             }
         }
+        if keys { onInputMonitoringCheck?(inputMonitoring) }
         if queryFailed {
             log?("周期检查：hidutil 映射状态查询失败（遥控器可能未连接），保持上次状态")
         }

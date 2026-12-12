@@ -27,8 +27,11 @@ final class HIDEngine: @unchecked Sendable {
 
     private weak var delegate: HIDEngineDelegate?
     private var manager: IOHIDManager?
+    private var listenerOpened = false
+    private var lastInputMonitoring: EnvCheckState = .unknown
     private var voiceDownAtNs: UInt64?
     private static let voiceLog = Logger(subsystem: "com.miremote.controller", category: "RemoteSpeech")
+    private static let listenerLog = Logger(subsystem: "com.miremote.controller", category: "RawHID")
 
     /// 设备接入/移除通知（main 接线：蓝牙重连后重装 hidutil 映射 / 移除后复位输入状态）。
     /// 回调线程 = manager 调度的 runloop 线程。
@@ -43,6 +46,7 @@ final class HIDEngine: @unchecked Sendable {
 
     func start() {
         guard manager == nil else { return }
+        lastInputMonitoring = EnvironmentCheck.inputMonitoring().state
 
         let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(IOOptionBits(kIOHIDOptionsTypeNone)))
         self.manager = mgr
@@ -65,12 +69,31 @@ final class HIDEngine: @unchecked Sendable {
 
         // 只走监听模式，绝不 seize——失败后 Close 重开会让 manager 收不到任何事件。
         let ret = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
-        if ret == kIOReturnSuccess {
+        listenerOpened = ret == kIOReturnSuccess
+        if listenerOpened {
             delegate?.hidLog("HID: 监听模式已打开")
+            Self.listenerLog.notice("原始按键监听已打开")
         } else {
-            delegate?.hidLog(String(format: "HID: 打开失败 0x%08X（需要输入监控权限？）", ret))
+            let error = String(format: "0x%08X", ret)
+            delegate?.hidLog("HID: 打开失败 \(error)（需要输入监控权限？）")
+            Self.listenerLog.error("原始按键监听打开失败：\(error, privacy: .public)")
         }
         delegate?.hidSeizeState(false)
+    }
+
+    /// 设备枚举可以成功但输入值回调因权限被拦截。授权后需换一个新的 manager。
+    func refreshInputMonitoring(_ access: EnvCheckState) -> Bool {
+        guard manager != nil else { return false }
+        let reopen = Self.needsListenerReopen(opened: listenerOpened, previous: lastInputMonitoring, current: access)
+        lastInputMonitoring = access
+        guard reopen else { return false }
+        stop()
+        start()
+        return true
+    }
+
+    static func needsListenerReopen(opened: Bool, previous: EnvCheckState, current: EnvCheckState) -> Bool {
+        current == .granted && (!opened || previous != .granted)
     }
 
     func stop() {
@@ -78,6 +101,7 @@ final class HIDEngine: @unchecked Sendable {
         IOHIDManagerUnscheduleFromRunLoop(mgr, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
         manager = nil
+        listenerOpened = false
         voiceDownAtNs = nil
     }
 

@@ -161,16 +161,6 @@ enum DouyinControls {
         throw Failure(fullscreen ? "抖音尚未确认直播播放器已全屏" : "抖音尚未确认已退出直播播放器全屏")
     }
 
-    static func readLiveRooms() -> Result<[String], Failure> {
-        do {
-            return .success(try withOperation {
-                let current = try followSnapshot()
-                return try liveRows(in: current).map(\.name)
-            })
-        } catch let failure as Failure { return .failure(failure) }
-        catch { return .failure(Failure("读取抖音直播列表失败：\(error.localizedDescription)")) }
-    }
-
     static func enterLiveRoom(named name: String) -> String? {
         perform {
             guard !name.isEmpty else { throw Failure("没有选择直播间") }
@@ -219,6 +209,7 @@ enum DouyinControls {
         let window: AXUIElement
         let bounds: CGRect
         let nodes: [Node]
+        var context: Context { (pid, app, window) }
     }
 
     private static var operationInFlight = false
@@ -250,7 +241,9 @@ enum DouyinControls {
 
     private static var accessibilityPID: pid_t?
 
-    static func context() throws -> (pid: pid_t, app: AXUIElement, window: AXUIElement) {
+    typealias Context = (pid: pid_t, app: AXUIElement, window: AXUIElement)
+
+    static func context() throws -> Context {
         try checkCancellation()
         guard let running = NSWorkspace.shared.frontmostApplication, running.bundleIdentifier == bundleID else {
             throw Failure("请先切换到抖音")
@@ -271,8 +264,7 @@ enum DouyinControls {
         try snapshot(context: context(), navigationOnly: navigationOnly)
     }
 
-    static func snapshot(context: (pid: pid_t, app: AXUIElement, window: AXUIElement),
-                                 navigationOnly: Bool) throws -> Snapshot {
+    static func snapshot(context: Context, navigationOnly: Bool, includeGameCards: Bool = false) throws -> Snapshot {
         let bounds = frame(context.window)
         guard bounds.width >= 320, bounds.height >= 200,
               attribute(context.window, kAXMinimizedAttribute) as? Bool != true else { throw Failure("抖音窗口当前不可用") }
@@ -282,7 +274,7 @@ enum DouyinControls {
         var navigationRoot: Int?
         var navigationComplete = false
         let deadline = ProcessInfo.processInfo.systemUptime + 0.45
-        func visit(_ element: AXUIElement, parent: Int?, depth: Int) {
+        func visit(_ element: AXUIElement, parent: Int?, depth: Int, inToolbar: Bool = false) {
             if navigationComplete { return }
             guard nodes.count < 2_000, depth < 64, ProcessInfo.processInfo.systemUptime < deadline else {
                 complete = false; return
@@ -310,9 +302,14 @@ enum DouyinControls {
                     navigationRoot = index
                 }
             }
-            // Embedded activity/gift web views are unrelated to player or navigation controls.
-            if role == "AXWebArea", let url, !isDouyin(url), url.absoluteString != "about:blank" { return }
-            for child in values[4] as? [AXUIElement] ?? [] { visit(child, parent: index, depth: depth + 1) }
+            // Only the clutter command needs the game's nested toolbar document.
+            if role == "AXWebArea", let url, !isDouyin(url), url.absoluteString != "about:blank" {
+                guard includeGameCards, inToolbar, url.absoluteString.hasPrefix("blob:https://www.douyin.com/") else { return }
+            }
+            let toolbar = inToolbar || classes.contains("ToolbarPlugin")
+            for child in values[4] as? [AXUIElement] ?? [] {
+                visit(child, parent: index, depth: depth + 1, inToolbar: toolbar)
+            }
             if navigationRoot == index {
                 // Finish the entire semantic sidebar to retain uniqueness checks,
                 // then skip the live directory's potentially huge card grid.
@@ -373,6 +370,10 @@ enum DouyinControls {
     /// Menu visibility uses this bounded walk, not the full player tree. Chromium's main
     /// web area appears before the feed/room descendants; do not enter that web area.
     static func primaryPage(_ window: AXUIElement) -> Page? {
+        primaryDocument(window)?.page
+    }
+
+    static func primaryDocument(_ window: AXUIElement) -> (page: Page, element: AXUIElement)? {
         var queue: [(AXUIElement, Int)] = [(window, 0)]
         var offset = 0
         let deadline = ProcessInfo.processInfo.systemUptime + 0.12
@@ -383,7 +384,7 @@ enum DouyinControls {
             if values[0] as? String == "AXWebArea" {
                 let info = attributes(element, [kAXTitleAttribute, kAXURLAttribute])
                 if let url = parseURL(info[1]), isDouyin(url) {
-                    return Page(title: info[0] as? String ?? "", url: url)
+                    return (Page(title: info[0] as? String ?? "", url: url), element)
                 }
                 continue
             }
@@ -928,12 +929,16 @@ enum DouyinControls {
     }
 
     static func validate(_ snapshot: Snapshot) throws {
+        try validate(snapshot.context)
+    }
+
+    static func validate(_ context: Context) throws {
         try checkCancellation()
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.pid else {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == context.pid else {
             throw Failure("抖音前台窗口已改变，请重试")
         }
-        guard let current = attribute(snapshot.app, kAXFocusedWindowAttribute),
-              CFGetTypeID(current) == AXUIElementGetTypeID(), CFEqual(current, snapshot.window) else {
+        guard let current = attribute(context.app, kAXFocusedWindowAttribute),
+              CFGetTypeID(current) == AXUIElementGetTypeID(), CFEqual(current, context.window) else {
             throw Failure("抖音前台窗口已改变，请重试", changedFocusedWindow: true)
         }
     }

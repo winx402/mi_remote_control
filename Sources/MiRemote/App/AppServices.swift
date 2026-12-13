@@ -81,7 +81,7 @@ func migrateConfigIfNeeded(_ input: MappingConfig) -> MappingConfig {
     var cfg = input
     if cfg.version < 2 {
         if cfg.profiles["global"] == nil { cfg.profiles["global"] = [:] }
-        for preset in Presets.all { Presets.apply(preset, to: &cfg) }
+        for preset in Presets.all where preset.id != Presets.t3Desktop.id { Presets.apply(preset, to: &cfg) }
         // 导航交互的明确入口：菜单键点按开关导航模式。
         var menu = cfg.profiles["global"]?["menu"] ?? KeyBinding()
         menu.tap = .layerToggle(3)
@@ -113,7 +113,7 @@ func migrateConfigIfNeeded(_ input: MappingConfig) -> MappingConfig {
         // 支持 App 的预设曾把 Home/菜单基础槽改成聚焦、地址栏、字幕等语义，
         // 造成同一实体键随 App 变义。将有用的 App 专属动作搬到 TV 控制模式（层2），
         // 基础态回归 global；只处理内置支持 App，不动用户自建 Profile。
-        let supported = Set(Presets.all.compactMap(\.bundleID))
+        let supported = Set(Presets.all.compactMap(\.bundleID)).subtracting([ChatDesktop.t3.rawValue])
         for profileName in supported {
             guard var profile = cfg.profiles[profileName] else { continue }
             for key in ["home", "menu"] {
@@ -186,6 +186,13 @@ func migrateConfigIfNeeded(_ input: MappingConfig) -> MappingConfig {
             cfg.profiles[bundle] = profile
         }
         cfg.version = 9
+    }
+    if cfg.version < 10 {
+        let bundle = ChatDesktop.t3.rawValue
+        if cfg.profiles[bundle] == nil, cfg.appNavigationProfiles?[bundle] == nil {
+            Presets.apply(Presets.t3Desktop, to: &cfg)
+        }
+        cfg.version = 10
     }
     return cfg
 }
@@ -1265,16 +1272,14 @@ private final class VoiceRuleStore: @unchecked Sendable {
     private let lock = NSLock()
     private var rules: [String: VoiceTriggerRule]?
     private var bundleID: String?
-    private var codexTwoPressDictation = false
-    private var codexPhysicalHold = false
+    private var chatVoice: [String: KeyBinding] = [:]
 
     func update(config: MappingConfig) {
         lock.lock()
         rules = config.voiceProfiles
-        codexTwoPressDictation = config.profiles["com.openai.codex"]?["voice"]?.tap
-            == .system(CodexDictation.actionName)
-        codexPhysicalHold = config.profiles["com.openai.codex"]?["voice"]?.hold
-            == .system("codex_context_voice_start")
+        for client in ChatDesktop.allCases {
+            chatVoice[client.rawValue] = config.profiles[client.rawValue]?["voice"]
+        }
         lock.unlock()
     }
 
@@ -1297,12 +1302,12 @@ private final class VoiceRuleStore: @unchecked Sendable {
 
     func useCodexPhysicalHold() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return codexPhysicalHold && bundleID == "com.openai.codex"
+        return chatVoice[bundleID ?? ""]?.hold == .system("codex_context_voice_start")
     }
 
     func suppressPhysicalVoice() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return codexTwoPressDictation && bundleID == "com.openai.codex"
+        return chatVoice[bundleID ?? ""]?.tap == .system(CodexDictation.actionName)
     }
 }
 
@@ -1463,6 +1468,7 @@ final class AppServices {
             let config = loadOrCreateConfig(at: options.configPath)
             voiceRuleStore.update(config: config)
             Task { @MainActor in
+                CodexDictation.configureT3(triggerConfig: VoiceTriggerRouting.resolve(config.voiceProfiles, bundleID: ChatDesktop.t3.rawValue))
                 DouyinLiveDictation.configure(triggerConfig: VoiceTriggerRouting.resolve(config.voiceProfiles, bundleID: DouyinLiveDictation.bundleID))
             }
             voiceApp.shouldSuppressPhysicalVoice = { [weak voiceRuleStore] in
@@ -1648,6 +1654,7 @@ final class AppServices {
         FocusInput.extraTerminalBundles = Set(config.settings.terminalApps ?? [])
         voiceRuleStore.update(config: config)
         Task { @MainActor in
+            CodexDictation.configureT3(triggerConfig: VoiceTriggerRouting.resolve(config.voiceProfiles, bundleID: ChatDesktop.t3.rawValue))
             DouyinLiveDictation.configure(triggerConfig: VoiceTriggerRouting.resolve(config.voiceProfiles, bundleID: DouyinLiveDictation.bundleID))
         }
         keyMapper?.resetDouyinVoiceReservation()

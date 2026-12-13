@@ -47,7 +47,7 @@ struct VoicePage: View {
                 if model.voiceMode == .remoteMic && !blackHoleInstalled {
                     Label(model.codexVoiceEngine == .wechat
                           ? "微信输入法接收遥控器声音需要 BlackHole 2ch；安装后重新启动音频服务。"
-                          : "Codex 系统本机识别可直接接收遥控器声音；其他 App 的输入法仍需要 BlackHole。", systemImage: "exclamationmark.triangle.fill")
+                          : "Codex 与 T3 Code 的系统本机识别可直接接收遥控器声音；其他 App 的输入法仍需要 BlackHole。", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
@@ -63,7 +63,7 @@ struct VoicePage: View {
                             subtitle: "语音键可另行映射为普通按键")
                 }
 
-                SettingsGroup(title: "Codex 遥控器识别引擎") {
+                SettingsGroup(title: "Codex 与 T3 Code 遥控器识别引擎") {
                     VStack(alignment: .leading, spacing: 8) {
                         Picker("识别引擎", selection: $model.codexVoiceEngine) {
                             Text("微信输入法（默认）").tag(CodexVoiceEngine.wechat)

@@ -535,7 +535,7 @@ final class AppNavigationAccessibility: @unchecked Sendable {
     }
 
     private static func initializesElectron(_ bundleID: String) -> Bool {
-        ["com.openai.codex", "com.bytedance.douyin.desktop"].contains(bundleID)
+        ChatDesktop.supports(bundleID) || bundleID == "com.bytedance.douyin.desktop"
     }
 
     private func initializeElectronIfNeeded(session: Session, budget: Budget) {

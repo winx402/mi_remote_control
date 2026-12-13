@@ -250,6 +250,10 @@ final class OverlayCenter {
     private var wheelIndex = 0
     private var wheelIdleTimer: Timer?
     private let codexSessions = CodexSessions()
+    private var t3Catalog: T3SessionCatalog?
+    private var t3Desktop: T3Desktop?
+    private var t3LoadTask: Task<Void, Never>?
+    private var t3Picking = false
     private var codexSettingsTask: Task<Void, Never>?
     private var codexSettingsEpoch: UInt64 = 0
     private var codexSnapshot = CodexSessions.Snapshot()
@@ -328,7 +332,9 @@ final class OverlayCenter {
             onOpenSettings?()
             return
         }
-        guard let requestedKind = Kind(rawValue: name) else {
+        let t3Sessions = name == ChatDesktop.t3.sessions
+        if t3Sessions, NSWorkspace.shared.frontmostApplication?.bundleIdentifier != ChatDesktop.t3.rawValue { return }
+        guard let requestedKind = Kind(rawValue: t3Sessions ? "codex_sessions" : name) else {
             log("未知浮层名: \(name)")
             return
         }
@@ -459,6 +465,10 @@ final class OverlayCenter {
             showPanel()
             reloadCodexSettings()
         case .codexSessions:
+            if t3Sessions {
+                loadT3Sessions()
+                break
+            }
             let identity = CodexSessionIdentity.capture()
             browsedSessions = false
             codexSelection = .dot
@@ -526,6 +536,12 @@ final class OverlayCenter {
         codexLaunchTask?.cancel()
         codexLaunchTask = nil
         codexSessions.cancel()
+        t3LoadTask?.cancel()
+        t3LoadTask = nil
+        t3Catalog = nil
+        t3Desktop?.endPicker()
+        t3Desktop = nil
+        t3Picking = false
         codexSnapshot = CodexSessions.Snapshot()
         codexList = CodexSessionList(entries: [])
         codexSelection = CodexSessionList.Selection()
@@ -1542,6 +1558,34 @@ final class OverlayCenter {
 
     // MARK: Codex 项目会话列表
 
+    private func loadT3Sessions() {
+        browsedSessions = false
+        codexSelection = .init()
+        codexSnapshot = .init(isLoading: true)
+        codexList = .init(entries: [], client: .t3)
+        t3Desktop = T3Desktop()
+        showPanel()
+        t3LoadTask = Task { [weak self] in
+            let catalog = await Task.detached(priority: .userInitiated) { T3SessionCatalog.load() }.value
+            guard !Task.isCancelled, let self, self.active == .codexSessions, self.codexList.client == .t3 else { return }
+            self.t3Catalog = catalog
+            var snapshot = catalog.snapshot
+            if self.t3Desktop == nil {
+                self.t3Desktop = T3Desktop()
+                if self.t3Desktop == nil { snapshot.error = "请打开 T3 Code 对话窗口，并确认 MiRemote 有辅助功能权限。" }
+            }
+            if let id = self.t3Desktop?.selectedThread(environment: catalog.environment) {
+                snapshot.currentIdentityKey = snapshot.entries.first(where: { $0.id == id })?.identityKey
+            }
+            let list = CodexSessionList(entries: snapshot.entries, sidebarProjects: snapshot.sidebarProjects, client: .t3)
+            self.codexSelection = list.selection(after: self.codexList, prior: self.codexSelection,
+                                                 browsed: self.browsedSessions, currentKey: snapshot.currentIdentityKey)
+            self.codexList = list
+            self.codexSnapshot = snapshot
+            self.sync(animated: false)
+        }
+    }
+
     private func codexStep(_ key: RemoteKey) {
         guard codexLaunchTask == nil else { return }
         browsedSessions = true
@@ -1563,6 +1607,17 @@ final class OverlayCenter {
               codexList.tabs.indices.contains(codexSelection.tab) else { return }
         let tab = codexList.tabs[codexSelection.tab]
         guard !tab.isTools, tab.id == tabID else { return }
+        if codexList.client == .t3 {
+            guard !codexSnapshot.isLoading else { return }
+            let project = tab.project?.name
+            let projects = codexSnapshot.sidebarProjects
+            launchCodexChat(selection: .init(tab: codexSelection.tab)) { [weak self] in
+                guard let desktop = self?.t3Desktop else { return "请在 T3 Code 对话窗口中打开会话列表。" }
+                if let project, projects.filter({ $0.name == project }).count != 1 { return "有同名项目，请在 T3 Code 中手动选择。" }
+                return await desktop.newDraft(project: project)
+            }
+            return
+        }
         launchCodexChat(selection: .init(tab: codexSelection.tab)) {
             let opened = await CodexSessions.openNew(in: tab.project)
             return opened ? nil : CodexSessions.newSessionFailure ?? "无法打开新会话，请重试。"
@@ -1570,7 +1625,7 @@ final class OverlayCenter {
     }
 
     private func openCodexDot() {
-        guard active == .codexSessions, codexList.tabs[codexSelection.tab].isRecent else { return }
+        guard active == .codexSessions, codexList.client == .codex, codexList.tabs[codexSelection.tab].isRecent else { return }
         launchCodexChat(selection: .dot) {
             await CodexDot.open() ? nil : "无法打开「你的 Dot」，请确认 Codex 侧栏中有此入口。"
         }
@@ -1598,7 +1653,37 @@ final class OverlayCenter {
     }
 
     private func runCodexTool(_ tool: CodexSessionList.Tool) {
-        guard active == .codexSessions, codexList.tabs[codexSelection.tab].isTools else { return }
+        guard active == .codexSessions, codexList.tabs[codexSelection.tab].isTools,
+              codexList.tools.contains(tool), codexLaunchTask == nil else { return }
+        if codexList.client == .t3 {
+            guard let desktop = t3Desktop else {
+                codexSnapshot.error = "请在 T3 Code 对话窗口中打开会话列表。"
+                sync(animated: false)
+                return
+            }
+            if tool == .t3Update {
+                if desktop.checkForUpdates() { close() }
+                else { codexSnapshot.error = "请展开 T3 Code 侧栏并确认检查更新按钮可用。"; sync(animated: false) }
+                return
+            }
+            panel?.orderOut(nil)
+            codexLaunchTask = Task { @MainActor [weak self] in
+                let opened = await desktop.beginPicker(effort: tool == .t3Effort)
+                guard !Task.isCancelled, let self, self.t3Desktop === desktop else { return }
+                self.codexLaunchTask = nil
+                self.t3Picking = opened
+                if opened {
+                    self.showHintBar([.init(keys: [.up, .down], text: "选择"),
+                                      .init(keys: [.ok], text: "应用"), .init(keys: [.back], text: "取消")])
+                } else {
+                    desktop.endPicker()
+                    self.codexSnapshot.error = "无法确认 T3 Code 当前会话的设置，请检查输入区。"
+                    self.sync(animated: false)
+                    self.panel?.orderFrontRegardless()
+                }
+            }
+            return
+        }
         if tool == .sessionSettings {
             open("codex_settings")
             return
@@ -1606,7 +1691,7 @@ final class OverlayCenter {
         close()
         Task { @MainActor in
             switch tool {
-            case .sessionSettings: break
+            case .sessionSettings, .t3Model, .t3Effort, .t3Update: break
             case .updateCodex:
                 if let message = await CodexAppUpdate.run() { CodexNavigation.showNotice(message) }
             }
@@ -1721,14 +1806,24 @@ final class OverlayCenter {
     }
 
     private func handleCodexKey(_ key: RemoteKey) {
+        if t3Picking {
+            if key == .home || key == .tv { close(); return }
+            if key == .back || t3Desktop?.handlePicker(key) != true {
+                t3Desktop?.endPicker()
+                t3Picking = false
+                showHintBar(HintBarCatalog.hints(for: .codexSessions))
+                panel?.orderFrontRegardless()
+            }
+            return
+        }
         switch key {
         case .up, .down, .left, .right:
             codexStep(key)
             startRepeat(key) { [weak self] in self?.codexStep(key) }
         case .ok:
             if codexList.tabs[codexSelection.tab].isTools {
-                if let row = codexSelection.row, CodexSessionList.Tool.allCases.indices.contains(row) {
-                    runCodexTool(CodexSessionList.Tool.allCases[row])
+                if let row = codexSelection.row, codexList.tools.indices.contains(row) {
+                    runCodexTool(codexList.tools[row])
                 }
                 return
             }
@@ -1738,6 +1833,14 @@ final class OverlayCenter {
                 return
             }
             guard codexLaunchTask == nil, let target = codexList.entry(at: codexSelection) else { return }
+            if codexList.client == .t3 {
+                launchCodexChat(selection: codexSelection) { [weak self] in
+                    guard let desktop = self?.t3Desktop, let url = self?.t3Catalog?.link(to: target.id),
+                          await desktop.open(url) else { return "请确认 T3 Code 桌面版的对话窗口在前台。" }
+                    return nil
+                }
+                return
+            }
             if CodexSessions.open(target) {
                 close()
             } else {
@@ -1857,6 +1960,7 @@ final class OverlayCenter {
     /// 闪一条提示条。基础态平时不常驻提示条，故到点自动收起。
     /// 浮层打开或已在功能层时不打扰——那两种状态的提示条另有主人。
     func noteProfileSwitch(_ bundleID: String?) {
+        if active == .codexSessions, codexList.client == .t3, bundleID != ChatDesktop.t3.rawValue { close() }
         if bundleID != "com.bytedance.douyin.desktop" { invalidateDouyinChannelRequest() }
         if active?.isDouyinMenu == true, bundleID != "com.bytedance.douyin.desktop" { close() }
         guard active == nil, !dockNavigationActive, applicationNavigationMode == nil,
@@ -2140,7 +2244,7 @@ enum HintBarCatalog {
     /// 只列 profile 显式声明且基础态确实生效的槽位；Back 必须额外 opt-in，
     /// 与 MappingEngine 的保护保持一致，避免提示条许诺引擎不认的绑定。
     static func hints(forBaseProfile bundleID: String, config: MappingConfig) -> [Hint] {
-        if bundleID == "com.openai.codex", config.profiles[bundleID]?["ok"]?.hold == .system("codex_context_submit") { return hintsForCodex() }
+        if ChatDesktop.supports(bundleID), config.profiles[bundleID]?["ok"]?.hold == .system("codex_context_submit") { return hintsForCodex() }
         var hints: [Hint] = []
         if let action = config.profiles[bundleID]?["ok"]?.tap {
             hints.append(Hint(keys: [.ok], text: ActionSummary.describe(action)))

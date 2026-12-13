@@ -64,21 +64,42 @@ enum CodexDictation {
     @MainActor private static var remotePasteTask: Task<Void, Never>?
     @MainActor private static var pasteboardLease: PasteboardLease?
 
-    enum TargetScope { case codex, douyinLive }
+    enum TargetScope {
+        case codex, t3, douyinLive
+
+        @MainActor var bundle: String {
+            switch self {
+            case .codex: ChatDesktop.codex.rawValue
+            case .t3: ChatDesktop.t3.rawValue
+            case .douyinLive: DouyinLiveDictation.bundleID
+            }
+        }
+    }
+    @MainActor private static var t3TriggerConfig = VoiceTriggerConfig()
+    @MainActor static func configureT3(triggerConfig: VoiceTriggerConfig) {
+        t3TriggerConfig = triggerConfig
+    }
+    @MainActor private static func trigger(for scope: TargetScope) -> VoiceTriggerConfig {
+        switch scope {
+        case .codex: triggerConfig
+        case .t3: t3TriggerConfig
+        case .douyinLive: douyinTriggerConfig
+        }
+    }
     @MainActor private static var activeScope: TargetScope = .codex
     @MainActor private static var douyinTriggerConfig = VoiceTriggerConfig()
-    @MainActor private static var targetLabel: String { activeScope == .codex ? "Codex" : "抖音直播" }
+    @MainActor private static var targetLabel: String { ChatDesktop(rawValue: activeScope.bundle)?.title ?? "抖音直播" }
     @MainActor static var activeBundleID: String {
-        activeScope == .codex ? "com.openai.codex" : DouyinLiveDictation.bundleID
+        activeScope.bundle
     }
     @MainActor static func configureDouyin(triggerConfig: VoiceTriggerConfig) {
         douyinTriggerConfig = triggerConfig
     }
     @MainActor private static func focus(_ scope: TargetScope) -> Bool {
-        scope == .codex ? CodexConversationControls.focusForDictation() : DouyinLiveDictation.focusForDictation()
+        scope != .douyinLive ? CodexConversationControls.focusForDictation() : DouyinLiveDictation.focusForDictation()
     }
     @MainActor private static func resolvedField(_ scope: TargetScope) -> AXUIElement? {
-        scope == .codex ? CodexConversationControls.resolvedDictationField() : DouyinLiveDictation.resolvedDictationField()
+        scope != .douyinLive ? CodexConversationControls.resolvedDictationField() : DouyinLiveDictation.resolvedDictationField()
     }
     private struct RemoteTarget {
         let scope: TargetScope
@@ -179,7 +200,7 @@ enum CodexDictation {
         // A second confirmed hold may supersede a released session still waiting
         // for cold startup; stop() below invalidates its callbacks and backlog.
         guard inputEnabled, !physicalHoldActive || remoteReleaseRequested else { return }
-        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == (scope == .codex ? "com.openai.codex" : DouyinLiveDictation.bundleID) else { return }
+        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == scope.bundle else { return }
         // 新一次按住不能把上次尚在等待的识别结果写进新上下文。
         stop(reason: nil, restoreImmediately: true)
         guard remoteIMEFinishing == nil else { return }
@@ -288,7 +309,7 @@ enum CodexDictation {
 
     @MainActor private static func beginRemoteInputMethod(target: RemoteTarget) {
         let prefix = "com.tencent.inputmethod.wetype"
-        let configured = target.scope == .codex ? triggerConfig : douyinTriggerConfig
+        let configured = trigger(for: target.scope)
         let cfg = VoiceTriggerConfig(keyName: configured.keyName, mode: .hold, imeBundlePrefix: prefix)
         guard configured.mode == .hold, VoiceTriggerConfig.keyTable[cfg.keyName] != nil else {
             notice("请将\(targetLabel)语音快捷键设为与微信输入法一致的“按住说话”键。")
@@ -834,7 +855,7 @@ enum CodexDictation {
     }
 
     @MainActor private static func captureRemoteTarget(scope: TargetScope = .codex) -> RemoteTarget? {
-        guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == (scope == .codex ? "com.openai.codex" : DouyinLiveDictation.bundleID),
+        guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == scope.bundle,
               let resolved = resolvedField(scope),
               systemFocusAllows(resolved),
               let appFocused = axElement(AXUIElementCreateApplication(app.processIdentifier), attribute: kAXFocusedUIElementAttribute),
@@ -846,7 +867,15 @@ enum CodexDictation {
         if let selection, !validRange(selection) { return nil }
         var pid: pid_t = 0
         guard AXUIElementGetPid(resolved, &pid) == .success, pid == app.processIdentifier else { return nil }
-        return RemoteTarget(scope: scope, contextID: scope == .douyinLive ? DouyinLiveDictation.contextID() : nil, pid: pid, element: resolved, window: window, selection: selection,
+        let contextID: String?
+        switch scope {
+        case .codex: contextID = nil
+        case .douyinLive: contextID = DouyinLiveDictation.contextID()
+        case .t3:
+            guard let route = T3Desktop.route(containing: resolved) else { return nil }
+            contextID = route
+        }
+        return RemoteTarget(scope: scope, contextID: contextID, pid: pid, element: resolved, window: window, selection: selection,
                             characterCount: characterCount(resolved))
     }
 
@@ -886,6 +915,10 @@ enum CodexDictation {
                 }
             }
             return .changed(issue)
+        }
+        if target.scope == .t3 {
+            guard let route = T3Desktop.route(containing: target.element) else { return .unavailable("t3-route") }
+            guard route == target.contextID else { return .changed("t3-route") }
         }
         let resolved: RemoteDictationContextGuard.Observation
         if target.scope == .douyinLive {
@@ -1197,8 +1230,8 @@ enum CodexDictation {
 
     /// 调度端已在主线程验证动作代次时直接调用，避免第二次异步跳转越过上下文边界。
     @MainActor static func toggleIfCurrent() {
-        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.openai.codex" else { return }
-        toggle()
+        guard let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, ChatDesktop.supports(bundle) else { return }
+        toggle(scope: bundle == ChatDesktop.t3.rawValue ? .t3 : .codex)
     }
 
     static func cancel(reason: String = "上下文改变") {
@@ -1223,7 +1256,7 @@ enum CodexDictation {
         guard remoteIMEFinishing == nil else { return }
         activeScope = scope
         guard let app = NSWorkspace.shared.frontmostApplication,
-              scope == .codex ? CodexNavigation.isAllowedBundle(app.bundleIdentifier) : app.bundleIdentifier == DouyinLiveDictation.bundleID else {
+              app.bundleIdentifier == scope.bundle else {
             notice("请先将\(targetLabel)切到前台，再使用听写。")
             return
         }
@@ -1235,9 +1268,9 @@ enum CodexDictation {
             notice("无法确认\(targetLabel)当前可编辑的输入框，本次未开始听写。")
             return
         }
-        let lockedTarget = scope == .douyinLive ? captureRemoteTarget(scope: scope) : nil
-        guard scope != .douyinLive || lockedTarget != nil else {
-            notice("无法锁存抖音直播聊天输入框，本次未开始听写。")
+        let lockedTarget = scope != .codex ? captureRemoteTarget(scope: scope) : nil
+        guard scope == .codex || lockedTarget != nil else {
+            notice("无法锁存\(targetLabel)聊天输入框，本次未开始听写。")
             return
         }
         guard let input = currentUsableInput() else {
@@ -1250,7 +1283,7 @@ enum CodexDictation {
         restoreTask = nil
 
         // 已启用且可选中的输入法优先；未启用微信时只尝试明确的系统听写菜单。
-        let cfg = scope == .codex ? triggerConfig : douyinTriggerConfig
+        let cfg = trigger(for: scope)
         if let prefix = cfg.imeBundlePrefix,
            cfg.mode == .hold,
            VoiceTriggerConfig.keyTable[cfg.keyName] != nil,
@@ -1467,7 +1500,7 @@ enum CodexDictation {
     /// 常规状态仅日志；内容来自固定状态字符串，不包含音频／听写正文。
     @MainActor private static func status(_ message: String) {
         Logger(subsystem: "com.miremote.controller", category: "RemoteSpeech").notice("\(message, privacy: .public)")
-        log("\(activeScope == .codex ? "Codex" : "抖音直播") 听写：\(message)")
+        log("\(targetLabel) 听写：\(message)")
     }
 
     // MARK: - 明确的系统菜单动作（不读取消息正文）

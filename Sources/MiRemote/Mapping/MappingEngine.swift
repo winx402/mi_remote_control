@@ -174,8 +174,12 @@ final class MappingEngine: @unchecked Sendable {
     /// A saved profile opts into context navigation through its explicit actions.
     /// Existing Codex/custom profiles retain their configured behavior.
     private var codexContextActive: Bool {
-        activeBundleID == "com.openai.codex" && effectiveLayer == 0
+        ChatDesktop.supports(activeBundleID) && effectiveLayer == 0
             && Presets.codexContextActions.contains { key, action in overlayDeclared(key)?.tap == action }
+    }
+    private var chatBackActive: Bool {
+        activeBundleID == ChatDesktop.codex.rawValue ||
+            (activeBundleID == ChatDesktop.t3.rawValue && baseBackOverride?.tap == .system("codex_context_back"))
     }
     private var applicationNavigationActive: Bool { applicationNavigationEnabled && !codexContextActive }
     private func codexContextKey(_ key: RemoteKey) -> Bool {
@@ -892,7 +896,7 @@ final class MappingEngine: @unchecked Sendable {
             holdMs: max(1, reserved?.holdMs ?? config.settings.holdMs),
             hasDouble: reserved?.double != nil && !usesImmediateDouyinTap(key) && !(key == .back && codexEditingBackPress),
             hasHold: reserved?.hold != nil || localHold != nil || mouseHold
-                || (key == .back && activeBundleID == "com.openai.codex")))
+                || (key == .back && chatBackActive)))
     }
 
     private func reservedDirectionAction(_ key: RemoteKey) -> Action? {
@@ -972,7 +976,7 @@ final class MappingEngine: @unchecked Sendable {
         if key == .back, gesture == .hold, context?.0 != contextGeneration { return }
         // Codex Return hold always owns this slot, including old saved profiles,
         // modal panels and mouse mode. A missing editor is a consumed hold.
-        if key == .back, gesture == .hold, activeBundleID == "com.openai.codex" {
+        if key == .back, gesture == .hold, chatBackActive {
             guard context?.0 == contextGeneration, context?.1 == MouseMode.shared.isActive,
                   overlayHandler == nil, !MouseMode.shared.isActive,
                   !TransientSystemUI.isMissionControlActive() else { return }
@@ -1097,7 +1101,7 @@ final class MappingEngine: @unchecked Sendable {
     private func captureCodexBackPress() {
         codexBackPress = nil
         codexEditingBackPress = false
-        guard activeBundleID == "com.openai.codex", effectiveLayer == 0,
+        guard chatBackActive, effectiveLayer == 0,
               overlayHandler == nil, !MouseMode.shared.isActive,
               !TransientSystemUI.isMissionControlActive() else { return }
         // A failed capture is a consumed press, never permission to retry later
@@ -1251,7 +1255,7 @@ final class MappingEngine: @unchecked Sendable {
         douyinTapContexts.removeValue(forKey: key)
         st.holdFired = true
         states[key] = st
-        if key == .back, activeBundleID == "com.openai.codex", effectiveLayer == 0 {
+        if key == .back, chatBackActive, effectiveLayer == 0 {
             let press = codexBackPress
             codexBackPress = nil
             codexEditingBackPress = false
@@ -1556,6 +1560,11 @@ extension MappingEngine {
     /// New context actions are opt-in, work with both configuration generations,
     /// and never let autorepeat or a stale press submit twice.
     static func codexContextSelfCheck() -> Bool {
+        ChatDesktop.allCases.allSatisfy { contextSelfCheck(client: $0) }
+    }
+
+    private static func contextSelfCheck(client: ChatDesktop) -> Bool {
+        let preset = client == .codex ? Presets.codexDesktop : Presets.t3Desktop
         var passed = true
         func expect(_ condition: Bool, _ message: String) {
             if !condition { passed = false; print("[MappingEngine.codexContextSelfCheck] FAIL: \(message)") }
@@ -1567,9 +1576,9 @@ extension MappingEngine {
             config.settings.holdMs = 600
             config.settings.doubleMs = 250
             config.profiles["global"] = ["voice": KeyBinding(tap: .voice)]
-            config.profiles["com.openai.codex"] = Presets.codexDesktop.bindings
-            config.profiles["com.openai.codex"]?["ok"]?.holdMs = 750
-            config.profiles["com.openai.codex"]?["voice"]?.holdMs = 450
+            config.profiles[client.rawValue] = preset.bindings
+            config.profiles[client.rawValue]?["ok"]?.holdMs = 750
+            config.profiles[client.rawValue]?["voice"]?.holdMs = 450
             if independentMode {
                 config.globalShortcuts = [
                     "left": KeyBinding(hold: .system("space_left"), holdMs: 650),
@@ -1583,7 +1592,7 @@ extension MappingEngine {
                 dispatch: { $0() }, scheduleAfter: { clock.schedule($0, $1) })
             var navigation: [RemoteKey] = []
             engine.onApplicationNavigation = { key, _ in navigation.append(key) }
-            engine.setActiveProfile("com.openai.codex")
+            engine.setActiveProfile(client.rawValue)
             engine.setApplicationNavigationEnabled(true) // stale saved geometric mode cannot win
             func event(_ key: RemoteKey, _ down: Bool) {
                 engine.handle(ButtonEvent(key: key, isDown: down, timeNs: 0))
@@ -1592,15 +1601,34 @@ extension MappingEngine {
             func take() -> [Action] { let result = runner.actions; runner.actions.removeAll(); return result }
             var dialogKeys: [RemoteKey] = []
             engine.onCodexUpdateKey = { dialogKeys.append($0) }
-            engine.setCodexUpdateDialogActive(true)
-            for key in [RemoteKey.up, .down, .left, .right] {
-                event(key, true); clock.advance(800); event(key, true); event(key, false)
+            if client == .codex {
+                engine.setCodexUpdateDialogActive(true)
+                for key in [RemoteKey.up, .down, .left, .right] {
+                    event(key, true); clock.advance(800); event(key, true); event(key, false)
+                }
+                event(.ok, true)
+                engine.setCodexUpdateDialogActive(false)
+                event(.ok, true); clock.advance(1000); event(.ok, false)
+                expect(dialogKeys == [.up, .down, .left, .right, .ok] && take().isEmpty,
+                       "update dialog handles each press once, including OK release after dismissal")
+            } else {
+                engine.setCodexUpdateDialogActive(true)
+                tap(.ok)
+                engine.setCodexUpdateDialogActive(false)
+                expect(dialogKeys.isEmpty && take() == [.system("codex_context_ok")], "T3 ignores the Codex updater")
+                engine.prepareCodexBackspace = {
+                    .init(editorFocused: true, perform: { runner.run(.system("test_delete")) },
+                          clear: { runner.run(.system("test_clear")) })
+                }
+                tap(.back); tap(.back)
+                event(.back, true); clock.advance(1500); event(.back, false)
+                expect(take() == [.system("test_delete"), .system("test_delete"), .system("test_clear")],
+                       "T3 Back retains per-press targets, clear does not quit")
+                event(.ok, true); clock.advance(200); engine.setActiveProfile(ChatDesktop.codex.rawValue)
+                clock.advance(1000); event(.ok, false)
+                expect(take().isEmpty, "a pending T3 submit cannot cross to Codex")
+                engine.setActiveProfile(client.rawValue)
             }
-            event(.ok, true)
-            engine.setCodexUpdateDialogActive(false)
-            event(.ok, true); clock.advance(1000); event(.ok, false)
-            expect(dialogKeys == [.up, .down, .left, .right, .ok] && take().isEmpty,
-                   "update dialog handles each press once, including OK release after dismissal")
             expect(engine.tapRoute.nativeDirections.isEmpty, "context directions enter engine")
             for key in [RemoteKey.up, .down, .left, .right] { tap(key) }
             expect(take() == [.system("codex_context_up"), .system("codex_context_down"),
@@ -1622,7 +1650,7 @@ extension MappingEngine {
             clock.advance(1); event(.ok, true); clock.advance(2000); event(.ok, false)
             expect(take() == [.system("codex_context_submit")], "hold submits once, release has no tap")
             tap(.menu); clock.advance(300); tap(.voice)
-            expect(take() == [.overlay("codex_sessions"), .system("codex_context_focus")],
+            expect(take() == [.overlay(client.sessions), .system("codex_context_focus")],
                    "menu opens sessions and short voice focuses input")
             event(.voice, true); clock.advance(449); event(.voice, true)
             expect(take().isEmpty, "voice repeat cannot start before its local threshold")
@@ -1638,13 +1666,13 @@ extension MappingEngine {
             event(.voice, true); clock.advance(100); engine.setActiveProfile("com.example.other")
             clock.advance(1000); event(.voice, true); event(.voice, false)
             expect(take().isEmpty, "focus loss before threshold consumes voice through release")
-            engine.setActiveProfile("com.openai.codex")
+            engine.setActiveProfile(client.rawValue)
             event(.voice, true); clock.advance(450); _ = take()
             engine.setActiveProfile("com.example.other")
             expect(take() == [.system("codex_context_voice_cancel")], "focus loss immediately releases active voice")
             event(.voice, true); event(.voice, false); clock.advance(1000)
             expect(take().isEmpty, "focus loss cannot replay the held voice press")
-            engine.setActiveProfile("com.openai.codex")
+            engine.setActiveProfile(client.rawValue)
             event(.voice, true); clock.advance(450); _ = take()
             engine.setOverlayCapture({ _ in })
             expect(take() == [.system("codex_context_voice_cancel")], "capture immediately releases active voice")
@@ -1691,7 +1719,7 @@ extension MappingEngine {
             engine.setApplicationNavigationEnabled(false)
             tap(.up)
             expect(take() == [.keyStroke(key: "up_arrow", mods: [])], "other applications retain arrows")
-            engine.setActiveProfile("com.openai.codex")
+            engine.setActiveProfile(client.rawValue)
             event(.down, true); expect(take() == [.system("codex_context_down")], "new context press begins")
             engine.setConfig(config); clock.advance(1000); event(.down, true); event(.down, false)
             expect(take().isEmpty, "reload cancels repeat and consumes held key")
@@ -1708,14 +1736,14 @@ extension MappingEngine {
             }
             engine.setActiveProfile("com.example.other")
             event(.voice, true); clock.advance(100)
-            engine.setActiveProfile("com.openai.codex")
+            engine.setActiveProfile(client.rawValue)
             event(.voice, true); clock.advance(1000); event(.voice, false)
             expect(take().isEmpty, "both configuration generations quarantine pre-profile voice repeat")
             tap(.voice)
             expect(take() == [.system("codex_context_focus")], "new physical press works after quarantined release")
             // Saved two-press dictation remains a normal explicit action until
             // the user installs the new physical-hold preset.
-            config.profiles["com.openai.codex"] = [
+            config.profiles[client.rawValue] = [
                 "voice": KeyBinding(tap: .system("codex_context_dictate"), hold: .voice),
             ]
             config.globalShortcuts = nil
@@ -1723,18 +1751,18 @@ extension MappingEngine {
             tap(.voice)
             expect(take() == [.system("codex_context_dictate")], "saved legacy voice actions are not reinterpreted")
             event(.voice, true); clock.advance(100)
-            config.profiles["com.openai.codex"] = Presets.codexDesktop.bindings
+            config.profiles[client.rawValue] = preset.bindings
             engine.setConfig(config)
             clock.advance(1000); event(.voice, true); event(.voice, false)
             expect(take().isEmpty, "preset replacement cannot borrow a legacy in-flight voice hold")
             tap(.voice)
             expect(take() == [.system("codex_context_focus")], "new preset works after legacy voice release")
             engine.setActiveProfile("com.example.other")
-            event(.voice, true); clock.advance(100); engine.setActiveProfile("com.openai.codex")
+            event(.voice, true); clock.advance(100); engine.setActiveProfile(client.rawValue)
             clock.advance(1000); event(.voice, true); event(.voice, false)
             expect(take().isEmpty, "profile change cannot borrow an unrelated in-flight voice hold")
             // A legacy/custom profile has not opted into semantic interception.
-            config.profiles["com.openai.codex"] = ["ok": KeyBinding(tap: .keyStroke(key: "return", mods: []))]
+            config.profiles[client.rawValue] = ["ok": KeyBinding(tap: .keyStroke(key: "return", mods: []))]
             config.globalShortcuts = nil
             engine.setConfig(config); engine.setApplicationNavigationEnabled(true)
             tap(.ok); tap(.up)

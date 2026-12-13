@@ -33,7 +33,7 @@ struct CodexSessionsView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 9) {
                 Image(systemName: "text.bubble")
-                Text("Codex 会话").font(.headline)
+                Text("\(list.client.title) 会话").font(.headline)
                 Spacer()
                 if snapshot.isLoading && currentTab?.isTools != true {
                     ProgressView().controlSize(.small)
@@ -45,7 +45,7 @@ struct CodexSessionsView: View {
             }
             if !list.tabs.isEmpty {
                 projectTabs
-                if currentTab?.isRecent == true {
+                if list.client == .codex, currentTab?.isRecent == true {
                     Button(action: onDot) {
                         HStack(spacing: 10) {
                             if isLaunching && dotSelected {
@@ -71,14 +71,14 @@ struct CodexSessionsView: View {
                 if let tab = currentTab, !tab.isTools {
                     Button { onNewChat(tab.id) } label: {
                         HStack(spacing: 8) {
-                            if isLaunching && !dotSelected {
+                            if isLaunching && !dotSelected && selected == nil {
                                 ProgressView().controlSize(.small)
                             } else {
                                 Image(systemName: "square.and.pencil")
                             }
                             Text("新建会话").fontWeight(.medium)
                             Spacer()
-                            Text(tab.project == nil ? "无工作区" : tab.title)
+                            Text(tab.project == nil ? (list.client == .t3 ? "当前项目" : "无工作区") : tab.title)
                                 .foregroundStyle(.secondary).lineLimit(1)
                         }
                         .padding(.horizontal, 12).frame(height: 38)
@@ -88,13 +88,13 @@ struct CodexSessionsView: View {
                             .stroke(selected == nil && !dotSelected ? Color.accentColor : Color.clear, lineWidth: 2))
                     }
                     .buttonStyle(.plain)
-                    .disabled(isLaunching)
+                    .disabled(isLaunching || (list.client == .t3 && snapshot.isLoading))
                     .accessibilityAddTraits(selected == nil && !dotSelected ? .isSelected : [])
                 }
             }
             if currentTab?.isTools == true {
                 VStack(spacing: 4) {
-                    ForEach(Array(CodexSessionList.Tool.allCases.enumerated()), id: \.offset) { index, tool in
+                    ForEach(Array(list.tools.enumerated()), id: \.offset) { index, tool in
                         Button { onTool(tool) } label: {
                             HStack {
                                 Image(systemName: tool.icon)
@@ -141,6 +141,9 @@ struct CodexSessionsView: View {
                     .onChange(of: currentTab?.id) { _, _ in scroll(proxy) }
                     .onChange(of: entries.map(\.identityKey)) { _, _ in scroll(proxy) }
                 }
+            }
+            if let error = snapshot.error {
+                Text(error).font(.callout).foregroundStyle(.secondary).lineLimit(2)
             }
             Text("↑↓ 选择 · ←→ 切换标签 · OK 打开 · 返回 / Home / TV 取消")
                 .font(.caption).foregroundStyle(.secondary)

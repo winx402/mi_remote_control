@@ -27,6 +27,18 @@ import Foundation
 // 5) apply(_:to:force:) 是 slot 级 overlay 合并：默认不覆盖用户已设好的同一槽位，
 //    force=true 才覆盖。gesture / layers 字典按子键逐项合并。
 
+/// The two desktop clients share physical gestures, never session data or native menus.
+enum ChatDesktop: String, CaseIterable, Sendable {
+    case codex = "com.openai.codex"
+    case t3 = "com.t3tools.t3code"
+
+    static func supports(_ bundle: String?) -> Bool {
+        bundle.flatMap(Self.init(rawValue:)) != nil
+    }
+    var title: String { self == .codex ? "Codex" : "T3 Code" }
+    var sessions: String { self == .codex ? "codex_sessions" : "t3_sessions" }
+}
+
 /// 一个可应用到 MappingConfig 的预设。
 /// - bundleID == nil：层绑定类，并入 "global"（绑定通常写在 layers 槽）。
 /// - bundleID != nil：per-app profile，并入对应 bundle 覆盖层。
@@ -200,6 +212,13 @@ enum Presets {
         ]
     )
 
+    static let t3Desktop: Preset = {
+        var bindings = codexDesktop.bindings
+        bindings["menu"] = KeyBinding(tap: .overlay(ChatDesktop.t3.sessions))
+        return Preset(id: "ai_t3_desktop", displayName: "T3 Code 桌面版",
+                      note: codexDesktop.note, bundleID: ChatDesktop.t3.rawValue, bindings: bindings)
+    }()
+
     static let chrome = Preset(
         id: "browser_chrome",
         displayName: "Google Chrome",
@@ -288,7 +307,7 @@ enum Presets {
         .action(ks("return")),
     ])
 
-    static let workPresets: [Preset] = [ghosttyAI, codexDesktop, chatGPT, chrome, safari, claudeDesktop, weChat]
+    static let workPresets: [Preset] = [ghosttyAI, codexDesktop, t3Desktop, chatGPT, chrome, safari, claudeDesktop, weChat]
 
     // MARK: - 4) 媒体 + 演示 per-app 预设
     //

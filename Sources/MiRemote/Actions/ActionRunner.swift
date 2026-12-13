@@ -233,6 +233,9 @@ final class ActionRunner: ActionRunning, CodexBackspacePreparing, @unchecked Sen
         let generation = readGeneration?()
         guard readGeneration == nil || generation != nil else { return }
         let current = { readGeneration?() == generation }
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              let bundle = front.bundleIdentifier, let client = ChatDesktop(rawValue: bundle) else { return }
+        let pid = front.processIdentifier
         let direction = ["codex_context_up", "codex_context_down", "codex_context_left", "codex_context_right"].contains(name)
         if direction {
             let admitted = Self.pendingCodexDirection.withLock { pending in
@@ -245,9 +248,9 @@ final class ActionRunner: ActionRunning, CodexBackspacePreparing, @unchecked Sen
         let issued = ContinuousClock.now
         DispatchQueue.main.async {
             defer { if direction { Self.pendingCodexDirection.withLock { $0 = false } } }
-            guard current() else { return }
+            guard current(), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
             guard issued.duration(to: .now) < .milliseconds(500) else { return }
-            if let action = CodexConversationControls.Action(rawValue: name) {
+            if client == .codex, let action = CodexConversationControls.Action(rawValue: name) {
                 let dialogKey: RemoteKey?
                 switch action {
                 case .up: dialogKey = .up
@@ -269,7 +272,7 @@ final class ActionRunner: ActionRunning, CodexBackspacePreparing, @unchecked Sen
                 return
             }
             if name == "codex_context_voice_start" {
-                CodexDictation.beginPhysicalHold()
+                CodexDictation.beginPhysicalHold(scope: client == .t3 ? .t3 : .codex)
                 return
             }
             if name == CodexDictation.actionName {

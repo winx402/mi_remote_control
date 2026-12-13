@@ -46,7 +46,7 @@ enum CodexBackspace {
 
     private static func target() -> Target? {
         guard AXIsProcessTrusted(), let front = NSWorkspace.shared.frontmostApplication,
-              front.bundleIdentifier == "com.openai.codex" else { return nil }
+              ChatDesktop.supports(front.bundleIdentifier) else { return nil }
         let app = AXUIElementCreateApplication(front.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 0.025)
         guard let raw = attribute(app, kAXFocusedUIElementAttribute),

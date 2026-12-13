@@ -17,7 +17,7 @@ enum CodexConversationScroll {
 
     @MainActor static func scroll(up: Bool, isCurrent: () -> Bool) {
         guard isCurrent(), let application = NSWorkspace.shared.frontmostApplication,
-              application.bundleIdentifier == "com.openai.codex", AXIsProcessTrusted() else { return }
+              ChatDesktop.supports(application.bundleIdentifier), AXIsProcessTrusted() else { return }
         let pid = application.processIdentifier
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.015)
@@ -41,7 +41,7 @@ enum CodexConversationScroll {
                   sameWindow(app, window: window, pid: pid) else { return }
             guard let path = hitPath(at: point, system: system, window: window, pid: pid,
                                      deadline: deadline, isCurrent: isCurrent),
-                  safeContent(path, point: point, window: bounds) else { continue }
+                  safeContent(path, point: point, window: bounds, t3: application.bundleIdentifier == ChatDesktop.t3.rawValue) else { continue }
             guard let original = CGEvent(source: nil)?.location,
                   let events = wheelEvents(at: point, restoring: original, up: up),
                   isCurrent(), sameWindow(app, window: window, pid: pid) else { return }
@@ -66,7 +66,13 @@ enum CodexConversationScroll {
     /// The nearest scrolling surface must be a substantial main-content pane.
     /// Anonymous WebAreas get a bounded central hit fallback when the leaf and
     /// ancestor roles are safe. Generic "history" never vetoes a conversation.
-    private static func safeContent(_ path: [Part], point: CGPoint, window: CGRect) -> Bool {
+    private static func safeContent(_ path: [Part], point: CGPoint, window: CGRect, t3: Bool = false) -> Bool {
+        if t3 {
+            // T3 can put a terminal, diff or browser in the right half of the window.
+            guard path.contains(where: { part in
+                part.label.lowercased().components(separatedBy: "\n").contains { ["conversation", "对话"].contains($0) }
+            }) else { return false }
+        }
         guard path.last?.role == "AXWindow", window.contains(point) else { return false }
         if path.first?.role == "AXButton" { return false }
         let inputRoles: Set<String> = ["AXTextArea", "AXTextField", "AXSearchField", "AXComboBox", "AXTextView"]
@@ -205,6 +211,10 @@ enum CodexConversationScroll {
                           Part(role: "AXWebArea", rect: window), Part(role: "AXWindow")]
         guard safeContent(transcript, point: point, window: window) else { return false }
         var path = transcript
+        path[1].label = "对话"
+        guard safeContent(path, point: point, window: window, t3: true) else { return false }
+        path[1].label = "Threads"
+        guard !safeContent(path, point: point, window: window, t3: true) else { return false }
         path[1].label = "" // Anonymous Chromium scroll viewport is also valid.
         guard safeContent(path, point: point, window: window) else { return false }
         for label in ["sidebar history", "composer", "terminal", "search results", "diff view", "history", "request-user-input", "question-card"] {

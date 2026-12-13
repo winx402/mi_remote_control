@@ -246,9 +246,8 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
 
     private func configureApplicationNavigation(_ profiles: [String: AppNavigationProfile]) {
         var effective = profiles
-        let codex = "com.openai.codex"
-        if model.config.profiles[codex]?["ok"]?.hold == .system("codex_context_submit") {
-            effective.removeValue(forKey: codex)
+        for client in ChatDesktop.allCases where model.config.profiles[client.rawValue]?["ok"]?.hold == .system("codex_context_submit") {
+            effective.removeValue(forKey: client.rawValue)
         }
         applicationNavigation.configure(effective)
     }

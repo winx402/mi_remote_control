@@ -1,12 +1,31 @@
 import Foundation
 
 struct CodexSessionList {
-    enum Tool: CaseIterable {
-        case sessionSettings, updateCodex
-        var title: String { self == .sessionSettings ? "当前会话设置" : "更新 Codex" }
-        var icon: String { self == .sessionSettings ? "slider.horizontal.3" : "arrow.down.circle" }
-        var detail: String { self == .sessionSettings ? "模型、思考强度与添加插件" : "用方向键选择更新窗口中的按钮，按 OK 确认" }
+    enum Tool {
+        case sessionSettings, updateCodex, t3Model, t3Effort, t3Update
+        var title: String {
+            switch self {
+            case .sessionSettings: "当前会话设置"
+            case .updateCodex: "更新 Codex"
+            case .t3Model: "当前会话模型"
+            case .t3Effort: "思考强度"
+            case .t3Update: "检查 T3 Code 更新"
+            }
+        }
+        var icon: String {
+            self == .updateCodex || self == .t3Update ? "arrow.down.circle" : "slider.horizontal.3"
+        }
+        var detail: String {
+            switch self {
+            case .sessionSettings: "模型、思考强度与添加插件"
+            case .updateCodex: "用方向键选择更新窗口中的按钮，按 OK 确认"
+            case .t3Model, .t3Effort: "上下选择，OK 应用，返回取消"
+            case .t3Update: "通过 T3 Code 侧栏检查更新"
+            }
+        }
     }
+    let client: ChatDesktop
+    var tools: [Tool] { client == .t3 ? [.t3Model, .t3Effort, .t3Update] : [.sessionSettings, .updateCodex] }
     static let recentTab = 1
 
     struct Tab: Identifiable {
@@ -43,7 +62,8 @@ struct CodexSessionList {
 
     let tabs: [Tab]
 
-    init(entries: [CodexSessions.Entry], sidebarProjects: [CodexSessionCatalog.Project] = []) {
+    init(entries: [CodexSessions.Entry], sidebarProjects: [CodexSessionCatalog.Project] = [], client: ChatDesktop = .codex) {
+        self.client = client
         let newest = CodexSessions.sorted(entries)
         let recent = Tab(id: "recent", title: "最近", hostTitle: nil, project: nil, isRemote: false,
                          entries: Array(newest.prefix(10)))
@@ -59,7 +79,7 @@ struct CodexSessionList {
         let projectGroups = Set(sidebarProjects.map(\.groupID))
         let projectless = Tab(id: "projectless", title: "无项目", hostTitle: nil, project: nil,
                               isRemote: false, entries: newest.filter { !projectGroups.contains($0.groupID) })
-        tabs = [tools, recent, projectless] + projects
+        tabs = (client == .t3 ? [tools, recent] : [tools, recent, projectless]) + projects
     }
 
     func entry(at selection: Selection) -> CodexSessions.Entry? {
@@ -74,12 +94,12 @@ struct CodexSessionList {
         if let current = entries.firstIndex(where: { $0.identityKey == currentKey }) {
             return Selection(tab: tab, row: current)
         }
-        return tabs[tab].isRecent ? .dot : Selection(tab: tab, row: entries.indices.first)
+        return tabs[tab].isRecent && client == .codex ? .dot : Selection(tab: tab, row: entries.indices.first)
     }
 
     func moved(_ selection: Selection, key: RemoteKey) -> Selection {
         if tabs[selection.tab].isTools, key == .up || key == .down {
-            let row = CodexSessions.movedIndex(selection.row ?? 0, delta: key == .up ? -1 : 1, count: Tool.allCases.count)
+            let row = CodexSessions.movedIndex(selection.row ?? 0, delta: key == .up ? -1 : 1, count: tools.count)
             return Selection(tab: selection.tab, row: row)
         }
         switch key {
@@ -87,7 +107,7 @@ struct CodexSessionList {
             let next = selection.tab + (key == .left ? -1 : 1)
             return tabs.indices.contains(next) ? initialSelection(tab: next) : selection
         case .up:
-            if tabs[selection.tab].isRecent, selection.row == nil { return .dot }
+            if client == .codex, tabs[selection.tab].isRecent, selection.row == nil { return .dot }
             guard let row = selection.row, row > 0 else { return Selection(tab: selection.tab) }
             return Selection(tab: selection.tab, row: row - 1)
         case .down:
@@ -105,7 +125,7 @@ struct CodexSessionList {
               let tab = tabs.firstIndex(where: { $0.id == previous.tabs[prior.tab].id }) else {
             return initialSelection(tab: Self.recentTab, currentKey: currentKey)
         }
-        if prior.item == .dot, tabs[tab].isRecent { return .dot }
+        if client == .codex, prior.item == .dot, tabs[tab].isRecent { return .dot }
         if tabs[tab].isTools { return Selection(tab: tab, row: prior.row ?? 0) }
         guard let oldRow = prior.row, !tabs[tab].entries.isEmpty else { return Selection(tab: tab) }
         let key = previous.entry(at: prior)?.identityKey
@@ -129,6 +149,11 @@ struct CodexSessionList {
         let emptyProject = CodexSessionCatalog.Project(id: "empty", name: "Empty", hostID: nil, roots: [])
         let sidebar = [localProject, remoteProject, emptyProject]
         let historical = CodexSessions.Entry(id: "old-folder", name: nil, updatedAt: 0, projectID: "cwd:/old", projectName: "Old")
+        let t3 = Self(entries: local, sidebarProjects: [localProject, emptyProject], client: .t3)
+        guard t3.tabs.count == 4, t3.tabs[2].title == "Beta", t3.tabs[3].entries.isEmpty,
+              t3.initialSelection(tab: 1).row == 0, t3.moved(Selection(tab: 1), key: .up) == Selection(tab: 1),
+              t3.moved(Selection(tab: 1, row: 0), key: .up).item == .newChat,
+              t3.tools == [.t3Model, .t3Effort, .t3Update] else { return false }
         let list = Self(entries: local + [remote, historical], sidebarProjects: sidebar)
         guard empty.tabs.count == 3, empty.entry(at: Selection()) == nil,
               list.tabs.count == 6, list.tabs[5].entries.isEmpty, list.tabs[1].entries.map(\.updatedAt) == [14,12,11,10,9,8,7,6,5,4],

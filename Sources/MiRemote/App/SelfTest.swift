@@ -251,6 +251,13 @@ enum SelfTest {
         expect(MappingEngine.selfCheck(), "MappingEngine 状态机自测")
         expect(MappingEngine.tapRouteSelfCheck(), "M3 方向键分流快照/判定自测")
         expect(MappingEngine.backOverrideSelfCheck(), "Codex 基础返回覆盖及控制模式超时回归")
+        expect(T3Desktop.modelIndex(in: [("AXButton", "添加附件"), ("AXPopUpButton", "GPT, High · Standard"),
+                                        ("AXButton", "开始语音输入")]) == 1
+               && T3Desktop.modelIndex(in: [("AXPopUpButton", "Attach files or a folder"),
+                                            ("AXPopUpButton", "GPT, Medium · Standard")]) == 1
+               && T3Desktop.modelIndex(in: [("AXButton", "添加附件"), ("AXPopUpButton", "权限：完全访问")]) == nil,
+               "T3 Code 中英文附件入口都能定位相邻模型按钮，排除权限菜单")
+        expect(T3SessionCatalog.selfCheck(), "T3 Code 只读会话、空项目、子任务过滤与链接隔离")
         expect(CodexSessionList.selfCheck(), "Codex 菜单默认最近、功能标签和跨项目导航")
         expect(CodexAppUpdate.selfCheck(), "Codex 原生更新动作识别")
         expect(CodexSessions.selfCheck(), "Codex 会话列表解码、排序、链接与取消代次")
@@ -260,7 +267,7 @@ enum SelfTest {
         expect(ATVVVoiceContinuation.selfCheck(), "持续按住时跨越遥控器音频分段，松手及重开失败时结束")
         expect(VoiceContinuityProbe.selfCheck(), "连续收音诊断有界观察、有效PCM与取消隔离")
         expect(MappingEngine.independentRoutingSelfCheck(), "全局手势优先于 App/浮层及音量连续调节")
-        expect(MappingEngine.codexContextSelfCheck(), "Codex 专用动作、长短按互斥与捕获优先")
+        expect(MappingEngine.codexContextSelfCheck(), "Codex / T3 Code 专用动作、长短按互斥、前台切换与捕获优先")
         expect(Presets.codexContextSelfCheck(), "Codex 对话遥控预设")
         expect(CodexConversationControls.selfCheck(), "Codex 表单识别、切题、输入与提交目标")
         expect(CodexBackspace.selfCheck(), "Codex 实际编辑焦点、普通退格与未聚焦返回")
@@ -965,7 +972,7 @@ enum SelfTest {
                 expect(combo == nil, "默认配置零同按组合（无手势/无瞬时层入口）", combo ?? "")
             }
             let baseNavigationOverride = cfg.profiles.first { profile, keys in
-                guard profile != "global", profile != "com.openai.codex" else { return false }
+                guard profile != "global", !ChatDesktop.supports(profile) else { return false }
                 return ["home", "menu"].contains { key in
                     guard let b = keys[key] else { return false }
                     return b.tap != nil || b.hold != nil || b.double != nil
@@ -1097,6 +1104,19 @@ enum SelfTest {
                 guard let a = try? encoder.encode(first), let b = try? encoder.encode(second) else { return false }
                 return a == b
             }
+            var previous = defaultConfig()
+            previous.version = 9
+            let t3 = ChatDesktop.t3.rawValue
+            previous.profiles[t3] = nil
+            var expectedUpgrade = previous
+            expectedUpgrade.profiles[t3] = Presets.t3Desktop.bindings
+            expectedUpgrade.version = 10
+            expect(same(migrateConfigIfNeeded(previous), expectedUpgrade), "v9 只新增 T3 Code 预设")
+            previous.appNavigationProfiles = [t3: AppNavigationProfile(mode: .buttons)]
+            expect(migrateConfigIfNeeded(previous).profiles[t3] == nil, "保留 T3 Code 原有按钮导航")
+            previous.appNavigationProfiles = nil
+            previous.profiles[t3] = ["ok": KeyBinding(tap: .focusInput)]
+            expect(same(migrateConfigIfNeeded(previous).profiles, previous.profiles), "保留自定义 T3 Code 按键")
             var old = defaultConfig()
             old.version = 8
             old.profiles["com.openai.codex"] = Presets.codexDesktop.bindings
@@ -1159,7 +1179,7 @@ enum SelfTest {
             for p in Presets.all {
                 if p.bindings["home"]?.tap != nil || p.bindings["home"]?.hold != nil
                     || p.bindings["home"]?.double != nil { bad = "\(p.id).home.base"; break }
-                if let tap = p.bindings["menu"]?.tap, !(p.id == Presets.codexDesktop.id && tap == .overlay("codex_sessions")) { bad = "\(p.id).menu.tap"; break }
+                if let tap = p.bindings["menu"]?.tap, !ChatDesktop.allCases.contains(where: { $0.rawValue == p.bundleID && tap == .overlay($0.sessions) }) { bad = "\(p.id).menu.tap"; break }
                 if p.bindings["menu"]?.hold != nil || p.bindings["menu"]?.double != nil {
                     bad = "\(p.id).menu.base"; break
                 }

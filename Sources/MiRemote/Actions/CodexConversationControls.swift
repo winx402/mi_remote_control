@@ -58,9 +58,12 @@ enum CodexConversationControls {
         // can report an intermediate group after an AX focus write and erase an
         // otherwise valid preview before the next physical press.
         previewOptionOrdinal = form.options.firstIndex(of: index)
+        previewT3Label = snapshot.nodes[index].t3 ? snapshot.nodes[index].label : nil
         previewClickCount = CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
         focusAfterPreview = element(snapshot.app, kAXFocusedUIElementAttribute as CFString)
-        answerHighlight.showTarget(snapshot.nodes[index].rect)
+        let hint = snapshot.nodes[index].t3
+            ? (form.options.contains(index) ? "长按 OK 选择" : "短按 OK 编辑回答") : ""
+        answerHighlight.showTarget(snapshot.nodes[index].rect, title: hint)
         highlightMonitor?.invalidate()
         highlightMonitor = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { _ in
             MainActor.assumeIsolated {
@@ -73,7 +76,7 @@ enum CodexConversationControls {
                     return
                 }
                 if bounds != snapshot.nodes[index].rect {
-                    answerHighlight.showTarget(bounds)
+                    answerHighlight.showTarget(bounds, title: hint)
                 }
             }
         }
@@ -84,6 +87,7 @@ enum CodexConversationControls {
         highlightMonitor = nil
         highlightedAnswer = nil
         previewOptionOrdinal = nil
+        previewT3Label = nil
         focusAfterPreview = nil
         lastFormRoot = nil
         answerHighlight.hide()
@@ -106,6 +110,7 @@ enum CodexConversationControls {
         clearAnswer()
     }
 
+    @MainActor private static var previewT3Label: String?
     @MainActor private static var previewOptionOrdinal: Int?
     @MainActor private static var previewClickCount: UInt32 = 0
     @MainActor private static var focusAfterPreview: AXUIElement?
@@ -138,10 +143,22 @@ enum CodexConversationControls {
         }
     }
 
+    private static func t3Option(_ node: Node) -> Bool {
+        if node.toggle || node.role == "AXRadioButton" { return true }
+        // Some Electron builds expose aria-pressed as a plain AXButton. Only
+        // accept T3's Option-number badge inside a verified live question.
+        guard node.role == "AXButton" else { return false }
+        return node.label.components(separatedBy: "\n").contains { line in
+            let suffix = normalized(line).suffix(3)
+            return suffix.hasPrefix(" ⌥") && suffix.last.map { "123456789".contains($0) } == true
+        }
+    }
+
     // T3 renders the question and message composer in the same form. The
     // option rows are aria-pressed buttons, not Codex's numbered reply cards.
     private static func t3Form(_ nodes: [Node]) -> Form? {
         let headers = nodes.indices.filter { nodes[$0].role == "AXButton" && matches(nodes[$0], t3QuestionTitles) }
+        guard !headers.contains(where: { matches(nodes[$0], ["显示问题及其选项", "show the question and its options"]) }) else { return nil }
         guard let first = headers.first else { return nil }
         var parent = nodes[first].parent
         while let root = parent {
@@ -155,15 +172,18 @@ enum CodexConversationControls {
             guard submit.count == 1, fields.count <= 1, headers.allSatisfy({ members.contains($0) }) else { continue }
             let options = members.filter { index in
                 let row = nodes[index]
-                return row.toggle && row.enabled && row.pressable && row.rect.width >= nodes[root].rect.width * 0.45
+                return t3Option(row) && row.enabled && row.pressable && row.rect.width >= nodes[root].rect.width * 0.45
                     && row.rect.midY < nodes[submit[0]].rect.midY
             }.sorted { nodes[$0].rect.midY < nodes[$1].rect.midY }
             guard !options.isEmpty || !fields.isEmpty else { continue }
             func usable(_ i: Int) -> Bool { nodes[i].enabled && nodes[i].pressable }
             let previous = buttons.filter { matches(nodes[$0], previousTitles) && usable($0) }
             let send = usable(submit[0]) ? submit[0] : nil
+            // A single-choice click schedules advance/submit inside T3 itself.
+            // Multi-select clicks toggle one answer. Neither permits a second
+            // automatic press on the footer, which may now belong to another question.
             return Form(root: root, options: options, fields: fields, previous: previous.count == 1 ? previous[0] : nil,
-                        next: matches(nodes[submit[0]], nextTitles) ? send : nil, submit: send)
+                        next: matches(nodes[submit[0]], nextTitles) ? send : nil, submit: send, immediateQuestion: true)
         }
         return nil
     }
@@ -350,7 +370,10 @@ enum CodexConversationControls {
     /// Accept dedicated forms, bounded radio forms, or the fixed question-card structure.
     /// Plain transcript lists and generic confirmation dialogs do not qualify.
     private static func activeForm(_ nodes: [Node]) -> Form? {
-        if nodes.first?.t3 == true { return t3Form(nodes) }
+        if nodes.first?.t3 == true {
+            guard !nodes.contains(where: { ["AXDialog", "AXSheet", "AXMenu"].contains($0.role) }) else { return nil }
+            return t3Form(nodes)
+        }
         var forms = questionCards(nodes)
         var roots = Set(nodes.indices.filter { formContainers.contains(nodes[$0].role) && contains(nodes[$0].label, formMarkers) })
         for index in nodes.indices where nodes[index].role == "AXButton" && matches(nodes[index], answerSubmits) {
@@ -393,7 +416,7 @@ enum CodexConversationControls {
     }
 
     private static func blocksChat(_ nodes: [Node]) -> Bool {
-        if nodes.first?.t3 == true && nodes.contains(where: { matches($0, t3QuestionTitles) }) { return true }
+        if nodes.first?.t3 == true && nodes.contains(where: { $0.role == "AXMenu" || matches($0, t3QuestionTitles) }) { return true }
         let live = nodes.indices.filter { !historicallyInactive($0, in: nodes) }
         return nodes.contains { ["AXDialog", "AXSheet"].contains($0.role) }
             || live.contains { contains(nodes[$0].label, formMarkers) }
@@ -542,24 +565,20 @@ enum CodexConversationControls {
         guard let front = NSWorkspace.shared.frontmostApplication, ChatDesktop.supports(front.bundleIdentifier),
               AXIsProcessTrusted() else { return nil }
         let app = accessibilityApplication(front.processIdentifier)
-        guard let window = element(app, kAXFocusedWindowAttribute as CFString), let bounds = frame(window),
-              let focused = element(app, kAXFocusedUIElementAttribute as CFString),
-              let role = string(focused, kAXRoleAttribute as CFString) else { return nil }
-        let inputLabel = inputRoles.contains(role) ? metadata(focused) : ""
+        guard let window = element(app, kAXFocusedWindowAttribute as CFString), let bounds = frame(window) else { return nil }
         if front.bundleIdentifier == ChatDesktop.t3.rawValue {
+            // A new T3 question leaves AX focus on the web area or reuses the
+            // composer. Discover it before routing the very first arrow.
             if let targetWindow, !CFEqual(targetWindow, window) { resetInputTarget() }
-            if questionRoot == nil {
-                if role == "AXTextArea", t3Editor(inputLabel) { composerTarget = focused; targetWindow = window }
-                return nil
-            }
-            // T3 keeps one editor and may focus a sibling when the option list
-            // changes. A question without a free-text field can still be navigated.
             if highlightedAnswer != nil,
                CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown) != previewClickCount {
                 clearAnswer()
             }
-            return snapshot()
+            return project(app, window: window, rect: bounds, root: window, pid: front.processIdentifier, budget: 0.35)
         }
+        guard let focused = element(app, kAXFocusedUIElementAttribute as CFString),
+              let role = string(focused, kAXRoleAttribute as CFString) else { return nil }
+        let inputLabel = inputRoles.contains(role) ? metadata(focused) : ""
         if hasComposerInputLabel(inputLabel), !isQuestionInputLabel(inputLabel) {
             if questionRoot != nil || targetWindow.map({ !CFEqual($0, window) }) == true { resetInputTarget() }
             targetWindow = window
@@ -622,11 +641,37 @@ enum CodexConversationControls {
         guard let action = Action(rawValue: name) else { return false }
         trace.notice("remote action=\(name, privacy: .public)")
         guard isCurrent() else { return true }
+        let t3 = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == ChatDesktop.t3.rawValue
         let focusedCard = syncFocusedInput()
-        if moveFocusedCaret(action, isCurrent: isCurrent) { return true }
-        if action == .submit, focusedCard == nil, submitFocusedComposer(isCurrent: isCurrent) { return true }
+        var t3Card: Form?
         let scrolling = action == .up || action == .down
-        if scrolling && questionRoot == nil {
+        if t3 {
+            guard let live = focusedCard, live.complete, live.nodes.first?.t3 == true, sameWindow(live), isCurrent() else {
+                unavailable("未能确认 T3 Code 当前问题，请稍后再试。")
+                return true
+            }
+            let form = activeForm(live.nodes)
+            t3Card = form
+            if form == nil, blocksChat(live.nodes) {
+                unavailable("请先展开当前问题或关闭遮挡的弹层。")
+                return true
+            }
+            if form == nil, questionRoot != nil {
+                resetInputTarget()
+                if action == .submit { return true }
+            }
+            if scrolling, form == nil {
+                CodexConversationScroll.scroll(up: action == .up, isCurrent: isCurrent)
+                return true
+            }
+            // Automatic focus on the shared T3 editor must not steal paging.
+            let editing = form?.fields.contains { index in
+                verifiedDictationField.map { CFEqual(live.elements[index], $0) } == true && live.nodes[index].focused
+            } == true
+            if (form == nil || editing), moveFocusedCaret(action, isCurrent: isCurrent) { return true }
+        } else if moveFocusedCaret(action, isCurrent: isCurrent) { return true }
+        if action == .submit, focusedCard == nil, submitFocusedComposer(isCurrent: isCurrent) { return true }
+        if !t3 && scrolling && questionRoot == nil {
             CodexConversationScroll.scroll(up: action == .up, isCurrent: isCurrent)
             return true
         }
@@ -637,7 +682,7 @@ enum CodexConversationControls {
             return true
         }
         guard isCurrent(), sameWindow(snapshot) else { return true }
-        let recognized = activeForm(snapshot.nodes)
+        let recognized = t3 ? t3Card : activeForm(snapshot.nodes)
         let heading = snapshot.nodes.contains { matches($0, questionTitles) }
         let skip = snapshot.nodes.contains { matches($0, skipTitles) }
         let custom = snapshot.nodes.contains { matches($0, customReplyTitles) }
@@ -676,7 +721,8 @@ enum CodexConversationControls {
             self.questionRoot = snapshot.elements[form.root]
             transitioningFrom = nil
         }
-        if snapshot.nodes.first?.t3 == true, let form = recognized, questionRoot == nil {
+        if t3, let form = recognized, questionRoot.map({ !CFEqual($0, snapshot.elements[form.root]) }) ?? true {
+            resetInputTarget()
             targetWindow = snapshot.elements[0]
             questionRoot = snapshot.elements[form.root]
             composerTarget = nil
@@ -708,6 +754,10 @@ enum CodexConversationControls {
                 press(arrow, in: snapshot, isCurrent: isCurrent)
                 followQuestionChange(from: snapshot, form: form, isCurrent: isCurrent)
             case .ok:
+                if t3, let pending = highlightedAnswer, form.options.contains(where: { CFEqual(snapshot.elements[$0], pending) }) {
+                    unavailable("长按 OK 确认选项。")
+                    return true
+                }
                 if let field = preferredField(form, nodes: snapshot.nodes),
                    highlightedAnswer.map({ CFEqual($0, snapshot.elements[field]) }) ?? true,
                    focus(field, in: snapshot) {
@@ -721,6 +771,21 @@ enum CodexConversationControls {
                     guard let root, CFEqual(root, snapshot.elements[form.root]),
                           let index = form.options.first(where: { CFEqual(snapshot.elements[$0], pending) }) else { return true }
                     if form.immediateQuestion {
+                        if t3 {
+                            guard previewT3Label == snapshot.nodes[index].label, sameWindow(snapshot), isCurrent(),
+                                  metadata(pending, includeHelp: snapshot.nodes[index].role == "AXButton") == snapshot.nodes[index].label,
+                                  bool(pending, kAXEnabledAttribute as CFString) != false,
+                                  actions(pending).contains(kAXPressAction as String),
+                                  sameWindow(snapshot), isCurrent(),
+                                  AXUIElementPerformAction(pending, kAXPressAction as CFString) == .success else {
+                                clearAnswer()
+                                unavailable("选项已变化，请重新选择。")
+                                return true
+                            }
+                            clearAnswer()
+                            trace.notice("T3 option pressed once")
+                            return true
+                        }
                         if select(index, in: snapshot, activateEvenIfSelected: true, isCurrent: isCurrent) {
                             clearAnswer()
                             followQuestionChange(from: snapshot, form: form, isCurrent: isCurrent)
@@ -917,8 +982,7 @@ enum CodexConversationControls {
                 try? await Task.sleep(for: .milliseconds(120))
             }
             // A click may already have completed this card. Never chase a new one.
-            guard let (after, sameCard, chosen) = checkedForm(), empty(sameCard, after),
-                  !after.nodes[chosen].t3 || after.nodes[chosen].selected,
+            guard let (after, sameCard, _) = checkedForm(), empty(sameCard, after),
                   let send = sameCard.submit else { return }
             press(send, in: after, isCurrent: eligible)
             clearAnswer()
@@ -940,6 +1004,7 @@ enum CodexConversationControls {
         if current == nil {
             current = rows.firstIndex { nodes[$0].focused || nodes[$0].selected }
         }
+        if current == nil, nodes[form.root].t3, up, let last = form.options.last { return last }
         guard let current else { return up ? rows.last : rows.first }
         return rows[min(rows.count - 1, max(0, current + (up ? -1 : 1)))]
     }
@@ -954,12 +1019,13 @@ enum CodexConversationControls {
     /// previews only when the user explicitly navigates them with up/down.
     @MainActor static func cycleInputTarget(isCurrent: () -> Bool) {
         guard isCurrent() else { return }
-        _ = syncFocusedInput()
+        let live = syncFocusedInput()
         let switchingToComposer = questionRoot != nil
         // Drop the old answer preview and dictation destination before lookup.
         // A partial scan must never leave the previous question armed for input.
         resetInputTarget()
-        guard let first = snapshot(preferForm: !switchingToComposer), first.complete,
+        let t3Snapshot = live?.nodes.first?.t3 == true ? live : nil
+        guard let first = t3Snapshot ?? snapshot(preferForm: !switchingToComposer), first.complete,
               sameWindow(first), isCurrent(), let window = first.elements.first else {
             if isCurrent(), !focusBottomComposer(isCurrent: isCurrent),
                NSWorkspace.shared.frontmostApplication?.bundleIdentifier == ChatDesktop.t3.rawValue {
@@ -1274,7 +1340,7 @@ enum CodexConversationControls {
             if rect.width > 0, rect.height > 0, !windowRect.intersects(rect) { continue }
             if values[4] as? Bool == true { continue }
             let editable = inputRoles.contains(role) && values[5] as? Bool != false
-            let actionable = ["AXButton", "AXRadioButton", "AXCheckBox", "AXRow"].contains(role) || (local && role == "AXGroup" && (12...75).contains(rect.height))
+            let actionable = ["AXButton", "AXRadioButton", "AXCheckBox", "AXRow"].contains(role) || (t3 && role == "AXToggleButton") || (local && role == "AXGroup" && (12...75).contains(rect.height))
             let readMetadata = actionable || editable || ["AXGroup", "AXForm", "AXRadioGroup", "AXDialog", "AXSheet", "AXScrollArea", "AXWebArea", "AXListBox"].contains(role)
             var label = readMetadata ? metadata(current, includeHelp: role == "AXButton") : ""
             if t3, role == "AXGroup", matches(Node(parent: nil, role: role, label: label),
@@ -1293,7 +1359,7 @@ enum CodexConversationControls {
             }
             let enabled = values[3] as? Bool != false
                 && (!(actionable || editable) || (rect.width > 0 && rect.height > 0 && windowRect.intersects(rect)))
-            let toggle = t3 && (role == "AXCheckBox" || (role == "AXButton" &&
+            let toggle = t3 && (role == "AXCheckBox" || role == "AXToggleButton" || (role == "AXButton" &&
                 ["AXToggle", "AXToggleButton"].contains(string(current, kAXSubroleAttribute as CFString) ?? "")))
             let selected = toggle || role == "AXRadioButton" || role == "AXCheckBox"
                 ? (values[7] as? Bool == true || numericSelection(current)) : false
@@ -1355,6 +1421,46 @@ enum CodexConversationControls {
               origin.x.isFinite, origin.y.isFinite, dimensions.width.isFinite, dimensions.height.isFinite,
               dimensions.width > 0, dimensions.height > 0 else { return nil }
         return CGRect(origin: origin, size: dimensions)
+    }
+
+    /// Desktop 0.1.16 exposes the current question beside the transcript.
+    /// The footer starts disabled and focus can still be on the web area.
+    static func t3QuestionSelfCheck() -> Bool {
+        let frame = CGRect(x: 100, y: 200, width: 720, height: 300)
+        func row(_ y: CGFloat) -> CGRect { CGRect(x: 110, y: y, width: 690, height: 30) }
+        var nodes = [
+            Node(parent: nil, role: "AXWindow", rect: frame, t3: true),
+            Node(parent: 0, role: "AXWebArea", rect: frame, focused: true, t3: true),
+            Node(parent: 1, role: "AXGroup", rect: frame, t3: true),
+            Node(parent: 2, role: "AXButton", label: "Question 1/2 不回答并关闭问题\n隐藏问题及其选项", rect: row(210), pressable: true, t3: true),
+            Node(parent: 3, role: "AXButton", label: "不回答并关闭问题", rect: row(210), pressable: true, t3: true),
+            Node(parent: 2, role: "AXGroup", rect: frame, t3: true),
+            Node(parent: 5, role: "AXButton", label: "选项三 ⌥3", rect: row(340), pressable: true, t3: true),
+            Node(parent: 5, role: "AXToggleButton", label: "选项二", rect: row(300), pressable: true, t3: true, toggle: true),
+            Node(parent: 5, role: "AXCheckBox", label: "选项一 ⌥1", rect: row(260), pressable: true, t3: true, toggle: true),
+            Node(parent: 2, role: "AXGroup", rect: frame, t3: true),
+            Node(parent: 9, role: "AXTextArea", label: "给 当前会话 发消息\n输入你自己的回答，或留空以使用选中的选项", rect: row(390), editable: true, t3: true),
+            Node(parent: 9, role: "AXButton", label: "下一题", rect: row(440), enabled: false, pressable: true, t3: true),
+            Node(parent: 9, role: "AXButton", label: "停止生成", rect: row(440), pressable: true, t3: true),
+            Node(parent: 1, role: "AXCheckBox", label: "切换主侧边栏", rect: row(270), pressable: true, t3: true, toggle: true)
+        ]
+        guard let first = activeForm(nodes), first.options == [8, 7, 6], first.fields == [10],
+              first.immediateQuestion, first.next == nil, first.submit == nil, blocksChat(nodes),
+              nextAnswer(in: first, nodes: nodes, from: nil, up: false) == 8,
+              nextAnswer(in: first, nodes: nodes, from: nil, up: true) == 6,
+              nextAnswer(in: first, nodes: nodes, from: 8, up: false) == 7,
+              nextAnswer(in: first, nodes: nodes, from: 6, up: false) == 10 else { return false }
+        nodes[11].enabled = true
+        guard activeForm(nodes)?.next == 11 else { return false }
+        nodes[11].label = "提交答案"
+        nodes[10].focused = true
+        guard let final = activeForm(nodes), final.next == nil, final.submit == 11, final.immediateQuestion,
+              nextAnswer(in: final, nodes: nodes, from: nil, up: false) == 8 else { return false }
+        nodes[3].label = "显示问题及其选项"
+        guard activeForm(nodes) == nil && blocksChat(nodes) else { return false }
+        nodes[3].label = "隐藏问题及其选项"
+        nodes.append(Node(parent: 1, role: "AXDialog", t3: true))
+        return activeForm(nodes) == nil && blocksChat(nodes)
     }
 
     /// Pure fixture checks: no AX, keyboard, mouse, network, or actual Codex UI access.

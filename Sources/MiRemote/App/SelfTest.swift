@@ -269,6 +269,7 @@ enum SelfTest {
         expect(MappingEngine.independentRoutingSelfCheck(), "全局手势优先于 App/浮层及音量连续调节")
         expect(MappingEngine.codexContextSelfCheck(), "Codex / T3 Code 专用动作、长短按互斥、前台切换与捕获优先")
         expect(Presets.codexContextSelfCheck(), "Codex 对话遥控预设")
+        expect(CodexConversationControls.t3QuestionSelfCheck(), "T3 提问卡初始无焦点、禁用下一题、选项顺序与单次确认")
         expect(CodexConversationControls.selfCheck(), "Codex 表单识别、切题、输入与提交目标")
         expect(CodexBackspace.selfCheck(), "Codex 实际编辑焦点、普通退格与未聚焦返回")
         expect(CodexConversationScroll.selfCheck(), "Codex 对话滚动落点")
